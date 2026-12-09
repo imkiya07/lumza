@@ -32,6 +32,7 @@ const adsApi = require('./lib/amazon-ads');
 const feesLib = require('./lib/fees');
 const historyLib = require('./lib/history');
 const productLib = require('./lib/product');
+const productsLib = require('./lib/products');
 
 const PORT = process.env.PORT || 3000;
 
@@ -476,6 +477,13 @@ app.post('/api/research/keyword', requireCustomer, async (req, res) => {
         opportunity: providersLib.opportunityScore({ bestRank, bestRankTitle: it.bestRankTitle, reviewCount: null, totalOffers, priceCents }),
       };
     });
+    // Grow the product index with everything this live search saw, so
+    // the Finder can browse it later without another Amazon call. An
+    // ingestion failure must never fail the research response.
+    try {
+      const mid = spapi.marketplaceIdOf(provider.cfg);
+      productsLib.upsertProducts(db, items.map((it) => productsLib.rowFromItem(it, it)), 'spapi', mid);
+    } catch (e) { /* index update is best-effort */ }
     recordCall(req.user.id, 'spapi', keyword);
     res.json({ keyword, total: found.total, items, calls: callState(req.user) });
   } catch (e) {
@@ -523,6 +531,10 @@ app.get('/api/research/asin/:asin', requireCustomer, async (req, res) => {
     // History snapshot from the live values just fetched (throttled
     // against identical repeats inside lib/history.js).
     historyLib.recordSnapshot(db, asin, mid, historyLib.extractSnapshotValues(mergedItem, pricing, offers));
+    // The viewed product also joins the product index (best-effort).
+    try {
+      productsLib.upsertProducts(db, [productsLib.rowFromProductModel(product)], 'spapi', mid);
+    } catch (e) { /* index update is best-effort */ }
     product.history = historyLib.historySummary(db, asin, mid);
     product.tracked = historyLib.isTracked(db, req.user.id, asin, mid);
     // SellerAmp-style profit, computed server-side when the request
@@ -613,6 +625,100 @@ app.get('/api/asin/:asin/history', requireCustomer, (req, res) => {
     marketplaceId: mid,
     points: historyLib.getSnapshots(db, asin, mid),
     summary: historyLib.historySummary(db, asin, mid),
+  });
+});
+
+/* ---------------------------- product index ------------------------------ */
+/*
+ * Our own accumulated product database (lib/products.js). The Finder
+ * browses THIS — server-side search, filters and pagination over every
+ * product live research, ASIN views and bulk ingestion have ever seen —
+ * instead of being limited to the 20 results of one live SP-API call.
+ * Browsing the index costs no live call and no plan allowance.
+ */
+app.get('/api/products/search', requireCustomer, (req, res) => {
+  const q = req.query || {};
+  const out = productsLib.searchProducts(db, {
+    q: typeof q.q === 'string' ? q.q.slice(0, 200) : '',
+    brand: typeof q.brand === 'string' ? q.brand.slice(0, 160) : '',
+    category: typeof q.category === 'string' ? q.category.slice(0, 160) : '',
+    minPriceCents: dollarsToCents(q.minPrice),
+    maxPriceCents: dollarsToCents(q.maxPrice),
+    maxRank: intOrNull(q.maxRank),
+    sort: typeof q.sort === 'string' ? q.sort : 'rank',
+    page: intOrNull(q.page),
+    pageSize: intOrNull(q.pageSize),
+  });
+  // Same labelled estimate the live research cards show, computed from
+  // the indexed (real) fields — the score itself is never stored.
+  for (const it of out.items) {
+    it.opportunity = providersLib.opportunityScore({
+      bestRank: it.bestRank, bestRankTitle: it.category,
+      reviewCount: it.reviewCount, totalOffers: it.totalOffers, priceCents: it.priceCents,
+    });
+  }
+  res.json(out);
+});
+app.get('/api/products/facets', requireCustomer, (req, res) => {
+  res.json(productsLib.productFacets(db));
+});
+app.get('/api/products/stats', requireCustomer, (req, res) => {
+  res.json(productsLib.productStats(db));
+});
+
+/* Bulk ingestion (admin): walk the Catalog Items API's pagination for
+ * one keyword and upsert every page into the product index, with one
+ * batched Pricing call per page. Stops cleanly at the last page, at
+ * the requested page budget, or on the first API error — whatever was
+ * already ingested stays ingested and is reported honestly. */
+app.post('/api/admin/ingest', requireAdmin, async (req, res) => {
+  const b = req.body || {};
+  const keyword = String(b.keyword || '').trim().slice(0, 120);
+  if (!keyword) return res.status(400).json({ error: 'A keyword is required.' });
+  const pages = Math.min(50, Math.max(1, intOrNull(b.pages) || 1));
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  const mid = spapi.marketplaceIdOf(provider.cfg);
+  let ingested = 0;
+  let pagesFetched = 0;
+  let stoppedReason = 'complete';
+  let pageToken = null;
+  for (let i = 0; i < pages; i++) {
+    let page;
+    try {
+      page = await spapi.catalogSearchPage(provider.cfg, { keywords: keyword, pageSize: 20, pageToken });
+    } catch (e) {
+      stoppedReason = `error: ${e.message || 'Amazon request failed.'}`;
+      break;
+    }
+    pagesFetched++;
+    let pricing = {};
+    if (page.items.length) {
+      try {
+        pricing = await spapi.competitivePricing(provider.cfg, page.items.map((x) => x.asin));
+      } catch (e) { pricing = {}; /* catalog rows still ingest */ }
+    }
+    try {
+      ingested += productsLib.upsertProducts(
+        db,
+        page.items.map((it) => productsLib.rowFromItem(it, pricing[it.asin] || null)),
+        'spapi',
+        mid
+      );
+    } catch (e) {
+      stoppedReason = `error: ${e.message || 'Database write failed.'}`;
+      break;
+    }
+    if (!page.nextToken) { stoppedReason = 'complete'; break; }
+    pageToken = page.nextToken;
+    if (i === pages - 1) stoppedReason = 'page-limit';
+  }
+  res.json({
+    keyword,
+    ingested,
+    pagesFetched,
+    stoppedReason,
+    totalInDb: productsLib.productStats(db).totalProducts,
   });
 });
 
