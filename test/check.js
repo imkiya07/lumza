@@ -116,6 +116,41 @@ const OFFERS_FIXTURE = {
     Offers: [{ SellerId: 'A1TESTSELLER', IsBuyBoxWinner: true, IsFulfilledByAmazon: true, SubCondition: { value: 'new' }, ListingPrice: { Amount: 27.99, CurrencyCode: 'USD' }, Shipping: { Amount: 2.0, CurrencyCode: 'USD' } }],
   },
 };
+/* Bulk-ingest fixtures: 4 products over 3 stub pages (2 + 1 + 1).
+ * Categories come from the sales-rank DISPLAY GROUP titles (Widgets /
+ * Gadgets) — the facet assertions rely on that priority. Prices arrive
+ * via the Pricing fixture below: $10 / $20 / $30 / $5. */
+const INGEST_ITEM_1 = {
+  asin: 'B0INGEST01',
+  summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Ingest Widget Alpha', brandName: 'IngestBrand' }],
+  images: [{ marketplaceId: 'ATVPDKIKX0DER', images: [{ variant: 'MAIN', link: 'https://m.media-amazon.com/images/I/ing1.jpg', height: 500, width: 500 }] }],
+  salesRanks: [{ marketplaceId: 'ATVPDKIKX0DER', displayGroupRanks: [{ websiteDisplayGroup: 'ingest', title: 'Widgets', rank: 100 }], classificationRanks: [{ classificationId: 'w1', title: 'Widget Parts', rank: 150 }] }],
+};
+const INGEST_ITEM_2 = {
+  asin: 'B0INGEST02',
+  summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Ingest Widget Beta', brandName: 'IngestBrand' }],
+  salesRanks: [{ marketplaceId: 'ATVPDKIKX0DER', displayGroupRanks: [{ websiteDisplayGroup: 'ingest', title: 'Widgets', rank: 50 }], classificationRanks: [{ classificationId: 'w1', title: 'Widget Parts', rank: 60 }] }],
+};
+const INGEST_ITEM_3 = {
+  asin: 'B0INGEST03',
+  summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Ingest Gadget Gamma', brandName: 'OtherBrand' }],
+  salesRanks: [{ marketplaceId: 'ATVPDKIKX0DER', displayGroupRanks: [{ websiteDisplayGroup: 'ingest', title: 'Gadgets', rank: 200 }], classificationRanks: [{ classificationId: 'g1', title: 'Gadget Parts', rank: 260 }] }],
+};
+const INGEST_ITEM_4 = {
+  asin: 'B0INGEST04',
+  summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Ingest Gadget Delta', brandName: 'OtherBrand' }],
+  salesRanks: [{ marketplaceId: 'ATVPDKIKX0DER', displayGroupRanks: [{ websiteDisplayGroup: 'ingest', title: 'Gadgets', rank: 5000 }], classificationRanks: [] }],
+};
+const INGEST_PRICING = [1000, 2000, 3000, 500].map((cents, i) => ({
+  ASIN: `B0INGEST0${i + 1}`, status: 'Success',
+  Product: {
+    CompetitivePricing: {
+      CompetitivePrices: [{ CompetitivePriceId: '1', Price: { LandedPrice: { CurrencyCode: 'USD', Amount: cents / 100 }, ListingPrice: { CurrencyCode: 'USD', Amount: cents / 100 }, Shipping: { CurrencyCode: 'USD', Amount: 0 } }, condition: 'New', subcondition: 'New', belongsToRequester: false }],
+      NumberOfOfferListings: [{ condition: 'New', count: 3 + i }],
+    },
+    SalesRankings: [],
+  },
+}));
 const CAMPAIGN_ROWS = [
   { campaignId: 'C1', campaignName: 'Alpha', impressions: 10000, clicks: 200, cost: 150, purchases7d: 10, sales7d: 500 },
   { campaignId: 'C2', campaignName: 'Beta', impressions: 5000, clicks: 50, cost: 40, purchases7d: 0, sales7d: 0 },
@@ -166,13 +201,21 @@ const stub = http.createServer(async (req, res) => {
       if (p === '/sellers/v1/marketplaceParticipations') {
         return json(res, 200, { payload: [{ marketplace: { id: 'ATVPDKIKX0DER', name: 'Amazon.com', countryCode: 'US' }, participation: { isParticipating: true } }] });
       }
+      if (p === '/catalog/2022-04-01/items' && req.method === 'GET' && u.searchParams.get('keywords') === 'ingest probe') {
+        const tok = u.searchParams.get('pageToken');
+        if (!tok) return json(res, 200, { numberOfResults: 4, items: [INGEST_ITEM_1, INGEST_ITEM_2], pagination: { nextToken: 'page2' } });
+        if (tok === 'page2') return json(res, 200, { numberOfResults: 4, items: [INGEST_ITEM_3], pagination: { nextToken: 'page3' } });
+        if (tok === 'page3') return json(res, 200, { numberOfResults: 4, items: [INGEST_ITEM_4] });
+        return json(res, 400, { errors: [{ code: 'InvalidInput', message: 'bad page token' }] });
+      }
       if (p === '/catalog/2022-04-01/items' && req.method === 'GET' && u.searchParams.get('keywords')) {
         return json(res, 200, { numberOfResults: 2, items: [CATALOG_ITEM_1, CATALOG_ITEM_2] });
       }
       if (p === '/catalog/2022-04-01/items/B08TESTAS1') return json(res, 200, CATALOG_ITEM_1);
       if (p === '/products/pricing/v0/competitivePrice') {
         const asins = (u.searchParams.get('Asins') || '').split(',');
-        return json(res, 200, { payload: PRICING_FIXTURE.payload.filter((e) => asins.includes(e.ASIN)) });
+        const all = PRICING_FIXTURE.payload.concat(INGEST_PRICING);
+        return json(res, 200, { payload: all.filter((e) => asins.includes(e.ASIN)) });
       }
       if (p === '/products/pricing/v0/items/B08TESTAS1/offers') return json(res, 200, OFFERS_FIXTURE);
       return json(res, 404, { errors: [{ code: 'NotFound', message: p }] });
@@ -431,6 +474,59 @@ async function main() {
     const after = await call('customer', 'POST', '/api/research/keyword', { keyword: 'cap probe' });
     check('granting Starter unblocks live calls', after.status === 200, after.status);
 
+    // ---- product index: auto-ingest, browse/search, facets, bulk ingest ----
+    // Everything the live calls above saw is now in our own database:
+    // 2 products (B08TESTAS1 via keyword + ASIN view, B09TESTAS2 via
+    // keyword). Browsing the index costs no live call.
+    const stats1 = await call('customer', 'GET', '/api/products/stats');
+    check('product stats: 2 auto-ingested products, spapi source, lastIngestAt set',
+      stats1.status === 200 && stats1.json.totalProducts === 2 && stats1.json.sources.length === 1 && stats1.json.sources[0].source === 'spapi' && stats1.json.sources[0].count === 2 && stats1.json.lastIngestAt != null, stats1.json);
+    const dbSearch = await call('customer', 'GET', '/api/products/search?q=silicone');
+    check('DB search finds the auto-ingested product with its live price (2999¢)',
+      dbSearch.status === 200 && dbSearch.json.total === 1 && dbSearch.json.items[0].asin === 'B08TESTAS1' && dbSearch.json.items[0].priceCents === 2999 && dbSearch.json.items[0].totalOffers === 8, dbSearch.json);
+    check('DB search: category prefers the display-group title (Kitchen & Dining)',
+      dbSearch.json.items[0].category === 'Kitchen & Dining' && dbSearch.json.items[0].bestRankTitle === 'Kitchen & Dining', dbSearch.json.items[0]);
+    check('DB search items carry the labelled opportunity estimate',
+      dbSearch.json.items[0].opportunity && dbSearch.json.items[0].opportunity.estimate === true && dbSearch.json.items[0].opportunity.score === 88, dbSearch.json.items[0].opportunity);
+    const facets1 = await call('customer', 'GET', '/api/products/facets');
+    check('facets: real brand + category counts from the DB',
+      facets1.json.brands.some((b) => b.brand === 'CookPro' && b.count === 1) && facets1.json.brands.some((b) => b.brand === 'BrightHome' && b.count === 1) &&
+      facets1.json.categories.some((c) => c.category === 'Kitchen & Dining' && c.count === 1) && facets1.json.categories.some((c) => c.category === 'Tools & Home Improvement' && c.count === 1), facets1.json);
+    const brandSearch = await call('customer', 'GET', '/api/products/search?brand=cookpro');
+    check('DB search brand filter is case-insensitive and exact', brandSearch.json.total === 1 && brandSearch.json.items[0].asin === 'B08TESTAS1', brandSearch.json);
+
+    const custIngest = await call('customer', 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 5 });
+    check('bulk ingest is admin-only', custIngest.status === 401, custIngest.status);
+    const ing = await call('admin', 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 5 });
+    check('bulk ingest walks 3 stub pages then stops complete (4 in, DB total 6)',
+      ing.status === 200 && ing.json.ingested === 4 && ing.json.pagesFetched === 3 && ing.json.stoppedReason === 'complete' && ing.json.totalInDb === 6, ing.json);
+    const ing1 = await call('admin', 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 1 });
+    check('bulk ingest honors the page budget (page-limit, upserts only)',
+      ing1.status === 200 && ing1.json.ingested === 2 && ing1.json.pagesFetched === 1 && ing1.json.stoppedReason === 'page-limit' && ing1.json.totalInDb === 6, ing1.json);
+    const stats2 = await call('customer', 'GET', '/api/products/stats');
+    check('product stats after ingest: 6 products in 1 marketplace', stats2.json.totalProducts === 6 && stats2.json.marketplaces.length === 1 && stats2.json.marketplaces[0].count === 6, stats2.json);
+    const catWidgets = await call('customer', 'GET', '/api/products/search?category=Widgets');
+    check('category browse: Widgets → 2 products', catWidgets.json.total === 2, catWidgets.json);
+    const catGadgets = await call('customer', 'GET', '/api/products/search?category=Gadgets');
+    check('category browse: Gadgets → 2 products', catGadgets.json.total === 2, catGadgets.json);
+    const ingSearch = await call('customer', 'GET', '/api/products/search?q=ingest');
+    check('DB search across ingested titles: 4 matches', ingSearch.json.total === 4, ingSearch.json);
+    const page1 = await call('customer', 'GET', '/api/products/search?q=ingest&sort=price-asc&pageSize=2&page=1');
+    const page2 = await call('customer', 'GET', '/api/products/search?q=ingest&sort=price-asc&pageSize=2&page=2');
+    check('DB pagination: price-asc pages of 2 cover all 4 in order',
+      page1.json.total === 4 && page1.json.items.map((i) => i.asin).join(',') === 'B0INGEST04,B0INGEST01' &&
+      page2.json.items.map((i) => i.asin).join(',') === 'B0INGEST02,B0INGEST03' && page2.json.page === 2 && page2.json.pageSize === 2, { p1: page1.json, p2: page2.json });
+    const rankSort = await call('customer', 'GET', '/api/products/search?q=ingest&sort=rank');
+    check('DB sort by rank: 50, 100, 200, 5000', rankSort.json.items.map((i) => i.bestRank).join(',') === '50,100,200,5000', rankSort.json.items);
+    const rankFilter = await call('customer', 'GET', '/api/products/search?q=ingest&maxRank=150');
+    check('DB max-BSR filter: only ranks ≤ 150', rankFilter.json.total === 2, rankFilter.json);
+    const priceFilter = await call('customer', 'GET', '/api/products/search?q=ingest&minPrice=15&maxPrice=35');
+    check('DB price-range filter ($15–$35): the $20 and $30 products', priceFilter.json.total === 2 && priceFilter.json.items.every((i) => i.priceCents >= 1500 && i.priceCents <= 3500), priceFilter.json);
+    const facets2 = await call('customer', 'GET', '/api/products/facets');
+    check('facets after ingest: Widgets/Gadgets categories + IngestBrand counts',
+      facets2.json.categories.some((c) => c.category === 'Widgets' && c.count === 2) && facets2.json.categories.some((c) => c.category === 'Gadgets' && c.count === 2) &&
+      facets2.json.brands.some((b) => b.brand === 'IngestBrand' && b.count === 2) && facets2.json.brands.some((b) => b.brand === 'OtherBrand' && b.count === 2), facets2.json);
+
     // ---- Keepa-style tracking & history + SellerAmp-style analysis ----
     // The first ASIN lookup above already recorded a snapshot (2999¢,
     // rank 45) from its live responses. Tracking with identical values
@@ -536,6 +632,57 @@ async function main() {
     check('snapshot load: oldest → newest with values intact', loadedSnaps.length === 2 && loadedSnaps[0].priceCents === 1000 && loadedSnaps[1].priceCents === 900 && loadedSnaps[1].bestRank === 12, loadedSnaps);
     check('snapshot with all-null values is not recorded', histLib.recordSnapshot(histDb, 'B0TEST0001', 'ATVPDKIKX0DER', {}) === false && histLib.historySummary(histDb, 'B0TEST0001', 'ATVPDKIKX0DER').points === 2);
     rawHist.close();
+
+    // ---- product index store/search against a throwaway DB ----
+    const productsLib = require('../lib/products');
+    const rawProd = new Database(path.join(dataDir, 'prod-test.db'));
+    const prodDb = {
+      exec: (sql) => rawProd.exec(sql),
+      prepare: (sql) => { const s = rawProd.prepare(sql); return { run: (...a) => s.run(...a), get: (...a) => stripMeta(s.get(...a)), all: (...a) => s.all(...a).map(stripMeta) }; },
+    };
+    prodDb.exec(productsLib.PRODUCTS_SCHEMA);
+    const ftsOk = productsLib.ensureFts(prodDb);
+    check('FTS init never crashes and is idempotent', productsLib.ensureFts(prodDb) === ftsOk && typeof ftsOk === 'boolean', ftsOk);
+    console.log(`    (product search path in this runtime: ${ftsOk ? 'FTS5' : 'LIKE fallback'})`);
+    check('category priority: display group > rank title > display-group code > null',
+      productsLib.categoryFor({ displayGroupTitle: 'Kitchen & Dining', bestRankTitle: 'Cooking Utensils', websiteDisplayGroup: 'kitchen' }) === 'Kitchen & Dining' &&
+      productsLib.categoryFor({ bestRankTitle: 'Cooking Utensils', websiteDisplayGroup: 'kitchen' }) === 'Cooking Utensils' &&
+      productsLib.categoryFor({ websiteDisplayGroup: 'kitchen' }) === 'kitchen' &&
+      productsLib.categoryFor({}) === null);
+    const seedRows = [
+      { asin: 'B0PROD0001', title: 'Alpha Widget', brand: 'BrandA', category: 'Widgets', imageUrl: 'https://x/1.jpg', priceCents: 1000, buyboxCents: 1000, lowestCents: 990, totalOffers: 4, bestRank: 10, rating: null, reviewCount: null },
+      { asin: 'B0PROD0002', title: 'Beta Widget', brand: 'BrandA', category: 'Widgets', imageUrl: null, priceCents: 2000, buyboxCents: null, lowestCents: null, totalOffers: 6, bestRank: 20, rating: null, reviewCount: null },
+      { asin: 'B0PROD0003', title: 'Gamma Gadget', brand: 'BrandB', category: 'Gadgets', imageUrl: null, priceCents: 3000, buyboxCents: null, lowestCents: null, totalOffers: 2, bestRank: 5, rating: 4.5, reviewCount: 120 },
+    ];
+    check('upsert writes all rows', productsLib.upsertProducts(prodDb, seedRows, 'spapi') === 3);
+    check('re-upsert with null metrics preserves known values, refreshes changed ones',
+      productsLib.upsertProducts(prodDb, [{ asin: 'B0PROD0001', title: 'Alpha Widget', brand: 'BrandA', category: 'Widgets', priceCents: null, totalOffers: null, bestRank: 8 }], 'spapi') === 1 &&
+      (() => { const r = productsLib.searchProducts(prodDb, { q: 'alpha' }); return r.total === 1 && r.items[0].priceCents === 1000 && r.items[0].totalOffers === 4 && r.items[0].bestRank === 8; })());
+    check('search: text query matches title tokens', productsLib.searchProducts(prodDb, { q: 'widget' }).total === 2);
+    check('search: brand + category filters combine', productsLib.searchProducts(prodDb, { brand: 'branda', category: 'widgets' }).total === 2 && productsLib.searchProducts(prodDb, { brand: 'BrandB', category: 'Widgets' }).total === 0);
+    check('search: price range + maxRank filters', productsLib.searchProducts(prodDb, { minPriceCents: 1500, maxPriceCents: 3500 }).total === 2 && productsLib.searchProducts(prodDb, { maxRank: 10 }).total === 2);
+    const pg = productsLib.searchProducts(prodDb, { sort: 'price-desc', pageSize: 2, page: 2 });
+    check('search: pagination is server-side (page 2 of price-desc = cheapest)', pg.total === 3 && pg.page === 2 && pg.items.length === 1 && pg.items[0].asin === 'B0PROD0001', pg);
+    check('search: pageSize is capped at 100', productsLib.searchProducts(prodDb, { pageSize: 500 }).pageSize === 100);
+    const pStats = productsLib.productStats(prodDb);
+    check('stats: totals + sources + lastIngestAt', pStats.totalProducts === 3 && pStats.sources[0].source === 'spapi' && pStats.sources[0].count === 3 && pStats.lastIngestAt != null, pStats);
+    const pFacets = productsLib.productFacets(prodDb);
+    check('facets: counts by brand and category', pFacets.brands.find((b) => b.brand === 'BrandA').count === 2 && pFacets.categories.find((c) => c.category === 'Gadgets').count === 1, pFacets);
+    check('rowFromItem maps a normalized item (category from display group)',
+      (() => { const row = productsLib.rowFromItem({ asin: 'B0MAP00001', title: 'T', brand: 'B', displayGroupTitle: 'Dept', bestRankTitle: 'Sub', bestRank: 42, imageUrl: 'https://x/y.jpg' }, { priceCents: 123, totalOffers: 7 }); return row.category === 'Dept' && row.priceCents === 123 && row.bestRank === 42 && row.totalOffers === 7; })());
+    // LIKE fallback: a handle whose exec refuses CREATE VIRTUAL TABLE
+    // simulates a libsql build without FTS5 — detection must report
+    // false (not crash) and search must still answer correctly.
+    const noFtsDb = {
+      exec: (sql) => { if (/VIRTUAL/i.test(sql)) throw new Error('no such module: fts5'); return prodDb.exec(sql); },
+      prepare: (sql) => prodDb.prepare(sql),
+    };
+    check('LIKE fallback: FTS-less handle detected, search + upsert still work',
+      productsLib.ensureFts(noFtsDb) === false &&
+      productsLib.searchProducts(noFtsDb, { q: 'widget' }).total === 2 &&
+      productsLib.searchProducts(noFtsDb, { q: 'gamma gadget' }).total === 1 &&
+      productsLib.upsertProducts(noFtsDb, seedRows, 'spapi') === 3);
+    rawProd.close();
   } finally {
     child.kill('SIGTERM');
     stub.close();
