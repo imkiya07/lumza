@@ -327,82 +327,147 @@ async function researchPage() {
   });
 }
 /* --------------------------- Product Finder ------------------------------- */
-/* Keyword search reusing POST /api/research/keyword; filters and sort run
- * client-side on the live results — they never re-query Amazon.
- * Keyword results carry no fulfillment (FBA/FBM) data: that only exists
- * on an ASIN's detail page, from its live offers — so no fulfillment
- * filter is offered here rather than a filter that could mislead. */
+/* Default view = browse OUR product database (GET /api/products/search):
+ * every product live research, ASIN views and bulk ingestion have ever
+ * seen, with server-side search, filters and REAL pagination — not just
+ * the 20 results of one live call. Browsing the database costs no live
+ * call. "Search live on Amazon" runs the live keyword research (which
+ * also adds its results to the database) and labels them as live.
+ * Categories are first-class: the strip lists each category with its
+ * REAL product count from the database, and clicking one browses that
+ * category with the same filters, sort and pagination.
+ * Index rows carry no fulfillment (FBA/FBM) data — that only exists on
+ * an ASIN's detail page — so no fulfillment filter is offered. */
 async function finderPage() {
   view.innerHTML = `<div class="wrap"><h1>Product Finder</h1>
-    <p class="small muted">Live SP-API catalog search, then filter and sort the live results right here. All figures are live data; the Opportunity Score is an estimate.</p>
-    ${providerConfigured('spapi') ? '' : unavailableBox()}
+    <p class="small muted" id="dbLine">Loading the product database…</p>
+    <div id="catStrip" style="margin:12px 0"></div>
     <form id="ff" class="card"><div class="filters">
-      <div class="f grow"><label>Keyword</label><input name="keyword" required placeholder="e.g. silicone kitchen utensils set"></div>
-      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Search live</button></div>
-    </div><p class="small muted">One live call per search.</p></form>
-    <div class="card" id="filterCard" hidden style="margin-top:14px">
-      <div class="filters">
-        <div class="f"><label>Min price ($)</label><input id="fMinPrice" type="number" min="0" step="0.01" placeholder="any"></div>
-        <div class="f"><label>Max price ($)</label><input id="fMaxPrice" type="number" min="0" step="0.01" placeholder="any"></div>
-        <div class="f"><label>Max BSR</label><input id="fMaxBsr" type="number" min="1" step="1" placeholder="any"></div>
-        <div class="f"><label>Min opportunity score</label><input id="fMinScore" type="number" min="0" max="100" step="1" placeholder="any"></div>
-        <div class="f"><label>Max offers</label><input id="fMaxOffers" type="number" min="0" step="1" placeholder="any"></div>
-        <div class="f"><label>Sort by</label><select id="fSort"><option value="relevance">Relevance</option><option value="price-asc">Price: low to high</option><option value="price-desc">Price: high to low</option><option value="rank-asc">Best rank</option><option value="score-desc">Opportunity score</option></select></div>
-      </div>
-      <p class="small muted">Keyword search results do not include fulfillment (FBA/FBM) data — that is only available on an ASIN's detail page, from its live offers.</p>
-    </div>
-    <div id="fres" style="margin-top:18px"></div></div>`;
-  let lastItems = [];
-  let lastKeyword = '';
-  let lastCalls = null;
-  const render = () => {
+      <div class="f grow"><label>Search the database</label><input id="fQ" placeholder="Title, brand, category or ASIN"></div>
+      <div class="f"><label>Brand</label><select id="fBrand"><option value="">All brands</option></select></div>
+      <div class="f"><label>Category</label><select id="fCategory"><option value="">All categories</option></select></div>
+      <div class="f"><label>Min price ($)</label><input id="fMinPrice" type="number" min="0" step="0.01" placeholder="any"></div>
+      <div class="f"><label>Max price ($)</label><input id="fMaxPrice" type="number" min="0" step="0.01" placeholder="any"></div>
+      <div class="f"><label>Max BSR</label><input id="fMaxBsr" type="number" min="1" step="1" placeholder="any"></div>
+      <div class="f"><label>Sort by</label><select id="fSort"><option value="rank">Best rank</option><option value="price-asc">Price: low to high</option><option value="price-desc">Price: high to low</option><option value="newest">Recently updated</option></select></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Search database</button></div>
+    </div><p class="small muted">Database results are products Lumza has collected from real Amazon responses. The Opportunity Score on each card is an estimate.</p></form>
+    <div id="fres" style="margin-top:18px"></div>
+    <form id="lf" class="card" style="margin-top:22px"><div class="filters">
+      <div class="f grow"><label>Search live on Amazon</label><input name="keyword" placeholder="e.g. silicone kitchen utensils set"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn ghost" type="submit">Search live on Amazon</button></div>
+    </div><p class="small muted">One live call. Live results are also added to the product database above.</p></form>
+    <div id="lres" style="margin-top:18px"></div></div>`;
+
+  const PAGE_SIZE = 24;
+  const state = { page: 1, category: '' };
+  const $f = (id) => document.getElementById(id);
+
+  function renderStrip(facets) {
+    const cats = (facets && facets.categories) || [];
+    const chip = (name, count, active) => `<button type="button" class="btn small ${active ? '' : 'ghost'}" data-cat="${esc(name)}" style="margin:0 6px 6px 0">${esc(name || 'All categories')}${count != null ? ` <span class="muted">(${num(count)})</span>` : ''}</button>`;
+    $('#catStrip').innerHTML = cats.length
+      ? `<div class="card"><h3 style="margin-top:0">Categories</h3>${chip('', null, !state.category)}${cats.map((c) => chip(c.category, c.count, state.category === c.category)).join('')}</div>`
+      : '';
+    $('#catStrip').querySelectorAll('[data-cat]').forEach((btn) => btn.addEventListener('click', () => {
+      state.category = btn.getAttribute('data-cat') || '';
+      state.page = 1;
+      $f('fCategory').value = state.category;
+      loadDb();
+      loadFacets();
+    }));
+  }
+  async function loadFacets() {
+    try {
+      const facets = await api('/api/products/facets');
+      const brandSel = $f('fBrand');
+      const curBrand = brandSel.value;
+      brandSel.innerHTML = '<option value="">All brands</option>' + (facets.brands || []).map((b) => `<option value="${esc(b.brand)}">${esc(b.brand)} (${num(b.count)})</option>`).join('');
+      brandSel.value = curBrand;
+      const catSel = $f('fCategory');
+      catSel.innerHTML = '<option value="">All categories</option>' + (facets.categories || []).map((c) => `<option value="${esc(c.category)}">${esc(c.category)} (${num(c.count)})</option>`).join('');
+      catSel.value = state.category;
+      renderStrip(facets);
+    } catch (e) { /* facets are decorative; the search below still works */ }
+  }
+  async function loadStats() {
+    try {
+      const s = await api('/api/products/stats');
+      $('#dbLine').innerHTML = `<b>${num(s.totalProducts)}</b> products in the Lumza database — growing daily. Browse them below, or search live to add more.`;
+      return s.totalProducts;
+    } catch (e) { $('#dbLine').textContent = ''; return null; }
+  }
+  async function loadDb() {
     const box = $('#fres');
-    if (!lastKeyword) return;
-    const minP = Number($('#fMinPrice').value); const maxP = Number($('#fMaxPrice').value);
-    const maxBsr = Number($('#fMaxBsr').value); const minScore = Number($('#fMinScore').value);
-    const maxOff = Number($('#fMaxOffers').value);
-    const minC = Number.isFinite(minP) && minP > 0 ? Math.round(minP * 100) : null;
-    const maxC = Number.isFinite(maxP) && maxP > 0 ? Math.round(maxP * 100) : null;
-    let items = lastItems.filter((it) => {
-      if (minC != null && (it.priceCents == null || it.priceCents < minC)) return false;
-      if (maxC != null && (it.priceCents == null || it.priceCents > maxC)) return false;
-      if (Number.isFinite(maxBsr) && maxBsr > 0 && (it.bestRank == null || it.bestRank > maxBsr)) return false;
-      if (Number.isFinite(minScore) && minScore > 0 && (it.opportunity == null || it.opportunity.score == null || it.opportunity.score < minScore)) return false;
-      if (Number.isFinite(maxOff) && maxOff >= 0 && (it.totalOffers == null || it.totalOffers > maxOff)) return false;
-      return true;
-    });
-    const sort = $('#fSort').value;
-    const by = {
-      'price-asc': (a, b) => (a.priceCents == null ? Infinity : a.priceCents) - (b.priceCents == null ? Infinity : b.priceCents),
-      'price-desc': (a, b) => (b.priceCents == null ? -1 : b.priceCents) - (a.priceCents == null ? -1 : a.priceCents),
-      'rank-asc': (a, b) => (a.bestRank == null ? Infinity : a.bestRank) - (b.bestRank == null ? Infinity : b.bestRank),
-      'score-desc': (a, b) => ((b.opportunity && b.opportunity.score) == null ? -1 : b.opportunity.score) - ((a.opportunity && a.opportunity.score) == null ? -1 : a.opportunity.score),
-    }[sort];
-    if (by) items = [...items].sort(by);
-    const byAsin = {};
-    items.forEach((it) => { byAsin[it.asin] = it; });
-    box.innerHTML = `<p class="small muted">Showing ${num(items.length)} of ${num(lastItems.length)} live results for “${esc(lastKeyword)}”. ${callsLine(lastCalls)}</p>
-      ${items.length ? `<div class="grid">${items.map(researchCard).join('')}</div>` : '<p>No live results match those filters — loosen a filter to see more.</p>'}`;
-    wireSaveButtons(box, byAsin);
-  };
-  ['fMinPrice', 'fMaxPrice', 'fMaxBsr', 'fMinScore', 'fMaxOffers', 'fSort'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.addEventListener('input', render);
-  });
-  $('#ff').addEventListener('submit', async (e) => {
+    box.innerHTML = '<p class="muted">Searching the database…</p>';
+    const params = new URLSearchParams();
+    const q = $f('fQ').value.trim();
+    if (q) params.set('q', q);
+    if ($f('fBrand').value) params.set('brand', $f('fBrand').value);
+    if (state.category) params.set('category', state.category);
+    if ($f('fMinPrice').value) params.set('minPrice', $f('fMinPrice').value);
+    if ($f('fMaxPrice').value) params.set('maxPrice', $f('fMaxPrice').value);
+    if ($f('fMaxBsr').value) params.set('maxRank', $f('fMaxBsr').value);
+    params.set('sort', $f('fSort').value);
+    params.set('page', String(state.page));
+    params.set('pageSize', String(PAGE_SIZE));
+    try {
+      const r = await api(`/api/products/search?${params.toString()}`);
+      const totalPages = Math.max(1, Math.ceil(r.total / r.pageSize));
+      if (state.page > totalPages) { state.page = totalPages; return loadDb(); }
+      const from = r.total === 0 ? 0 : (r.page - 1) * r.pageSize + 1;
+      const to = Math.min(r.total, r.page * r.pageSize);
+      const pageBtns = [];
+      for (let p = 1; p <= totalPages; p++) {
+        if (p === 1 || p === totalPages || Math.abs(p - r.page) <= 2) pageBtns.push(p);
+        else if (pageBtns[pageBtns.length - 1] !== '…') pageBtns.push('…');
+      }
+      const pager = r.total > r.pageSize ? `<div style="margin-top:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button type="button" class="btn small ghost" data-page="${r.page - 1}" ${r.page <= 1 ? 'disabled' : ''}>← Prev</button>
+        ${pageBtns.map((p) => p === '…' ? '<span class="muted">…</span>' : `<button type="button" class="btn small ${p === r.page ? '' : 'ghost'}" data-page="${p}">${p}</button>`).join('')}
+        <button type="button" class="btn small ghost" data-page="${r.page + 1}" ${r.page >= totalPages ? 'disabled' : ''}>Next →</button></div>` : '';
+      const byAsin = {};
+      (r.items || []).forEach((it) => { byAsin[it.asin] = it; });
+      box.innerHTML = r.total === 0
+        ? `<div class="card"><h3>Nothing in the database matches — yet</h3><p>No collected product fits those filters. Loosen a filter, or run a live Amazon search below: every live result is added to the database, so the next browse finds more.</p></div>`
+        : `<p class="small muted">Showing ${num(from)}–${num(to)} of ${num(r.total)} products${state.category ? ` in “${esc(state.category)}”` : ''} — from the Lumza database (no live call used).</p>
+          <div class="grid">${r.items.map(researchCard).join('')}</div>${pager}`;
+      wireSaveButtons(box, byAsin);
+      box.querySelectorAll('[data-page]').forEach((btn) => btn.addEventListener('click', () => {
+        const p = Number(btn.getAttribute('data-page'));
+        if (p >= 1 && p <= totalPages && p !== state.page) { state.page = p; loadDb(); }
+      }));
+    } catch (err) { box.innerHTML = errBox(err); }
+  }
+
+  $('#ff').addEventListener('submit', (e) => { e.preventDefault(); state.category = $f('fCategory').value; state.page = 1; loadDb(); loadFacets(); });
+  ['fBrand', 'fSort'].forEach((id) => $f(id).addEventListener('change', () => { state.page = 1; loadDb(); }));
+  $f('fCategory').addEventListener('change', () => { state.category = $f('fCategory').value; state.page = 1; loadDb(); loadFacets(); });
+
+  $('#lf').addEventListener('submit', async (e) => {
     e.preventDefault();
     const kw = e.target.keyword.value.trim();
-    const box = $('#fres');
+    if (!kw) return;
+    const box = $('#lres');
     box.innerHTML = '<p class="muted">Searching Amazon live…</p>';
     try {
       const r = await api('/api/research/keyword', { method: 'POST', body: JSON.stringify({ keyword: kw }) });
-      lastItems = r.items || [];
-      lastKeyword = kw;
-      lastCalls = r.calls || null;
-      $('#filterCard').hidden = false;
-      render();
+      const byAsin = {};
+      (r.items || []).forEach((it) => { byAsin[it.asin] = it; });
+      box.innerHTML = `<p class="small muted"><b>Live from Amazon</b> — ${num(r.total)} catalog matches for “${esc(kw)}”, showing ${(r.items || []).length}. These results were also added to the product database. ${callsLine(r.calls)}</p>
+        ${(r.items || []).length ? `<div class="grid">${r.items.map(researchCard).join('')}</div>` : '<p>No products found for that keyword.</p>'}`;
+      wireSaveButtons(box, byAsin);
+      loadStats(); loadFacets(); state.page = 1; loadDb();
     } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
   });
+
+  const total = await loadStats();
+  await loadFacets();
+  if (total === 0) {
+    $('#fres').innerHTML = `<div class="card"><h3>The product database is still empty</h3><p>It fills up from real Amazon data: run a live search below, open any ASIN, and every product seen is collected here for fast browsing later. Nothing is pre-filled or invented.</p></div>`;
+  } else {
+    loadDb();
+  }
 }
 
 /* ---------------------------- Deals Finder -------------------------------- */
