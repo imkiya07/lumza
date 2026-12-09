@@ -682,6 +682,37 @@ async function main() {
       productsLib.searchProducts(noFtsDb, { q: 'widget' }).total === 2 &&
       productsLib.searchProducts(noFtsDb, { q: 'gamma gadget' }).total === 1 &&
       productsLib.upsertProducts(noFtsDb, seedRows, 'spapi') === 3);
+    // Remote (Hrana) constraint, simulated: the live Turso DB rejects a
+    // hand-rolled BEGIN/COMMIT pair ("cannot commit - no transaction is
+    // active"). A handle whose transaction() throws must still upsert
+    // correctly — via db.batch when the handle provides it (built over
+    // the raw driver's own transaction, like the lib/db.js wrapper)…
+    const txThrowDb = {
+      exec: (sql) => prodDb.exec(sql),
+      prepare: (sql) => prodDb.prepare(sql),
+      transaction: () => { throw new Error('SQLite error: cannot commit - no transaction is active'); },
+      batch: (stmts) => {
+        const runAll = rawProd.transaction((items) => { for (const s of items) rawProd.prepare(s.sql).run(...(s.args || [])); });
+        runAll(stmts);
+        return stmts.length;
+      },
+    };
+    check('batch path: handle with throwing transaction() still upserts + FTS-searches',
+      productsLib.upsertProducts(txThrowDb, [{ asin: 'B0PROD0004', title: 'Delta Doohickey', brand: 'BrandC', category: 'Gizmos', priceCents: 4500, totalOffers: 3, bestRank: 7 }], 'spapi') === 1 &&
+      productsLib.searchProducts(txThrowDb, { q: 'delta' }).total === 1 &&
+      productsLib.searchProducts(txThrowDb, { q: 'delta' }).items[0].priceCents === 4500 &&
+      productsLib.productStats(txThrowDb).totalProducts === 4);
+    // …and via plain sequential writes when batch ALSO throws.
+    const batchThrowDb = {
+      exec: (sql) => prodDb.exec(sql),
+      prepare: (sql) => prodDb.prepare(sql),
+      transaction: () => { throw new Error('SQLite error: cannot commit - no transaction is active'); },
+      batch: () => { throw new Error('SQLite error: cannot commit - no transaction is active'); },
+    };
+    check('sequential fallback: handle with throwing transaction() AND batch() still upserts',
+      productsLib.upsertProducts(batchThrowDb, [{ asin: 'B0PROD0005', title: 'Epsilon Gizmo', brand: 'BrandC', category: 'Gizmos', priceCents: 500, totalOffers: 1, bestRank: 99 }], 'spapi') === 1 &&
+      productsLib.searchProducts(batchThrowDb, { q: 'epsilon' }).total === 1 &&
+      productsLib.productStats(batchThrowDb).totalProducts === 5);
     rawProd.close();
   } finally {
     child.kill('SIGTERM');
