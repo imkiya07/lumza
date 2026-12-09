@@ -300,12 +300,34 @@ app.get('/api/site', (req, res) => res.json({
   providers: providerStatusList(),
 }));
 app.get('/api/plans', (req, res) => res.json({ plans: PLANS }));
+/* Public fee-reference tables for the standalone Profit Calculator.
+ * These are the PUBLISHED Amazon fee schedules transcribed in
+ * lib/fees.js — no secrets, no account data. The client reuses them
+ * for manual (no-ASIN) profit estimates; every figure derived from
+ * them is labelled "estimate" by the caller. */
+app.get('/api/calc/reference', (req, res) => res.json({
+  label: 'estimate',
+  basis: 'Amazon published fee schedule (US, 2025) — estimate',
+  referral: {
+    rules: feesLib.REFERRAL_RULES.map((r) => ({ category: r.category, match: r.match, pct: r.pct, minFeeCents: r.minFeeCents, ...(r.lowPrice ? { lowPrice: r.lowPrice } : {}) })),
+    default: feesLib.REFERRAL_DEFAULT,
+  },
+  fba: {
+    dimWeightDivisor: 139,
+    sizeTierLimits: feesLib.SIZE_TIER_LIMITS,
+    smallStandardBands: feesLib.SMALL_STANDARD_BANDS,
+    largeStandardBands: feesLib.LARGE_STANDARD_BANDS,
+    largeStandardAbove3Lb: feesLib.FBA_FORMULAS.largeStandardAbove3Lb,
+    largeBulky: feesLib.FBA_FORMULAS.largeBulky,
+    extraLarge: feesLib.FBA_FORMULAS.extraLarge,
+  },
+}));
 app.get('/robots.txt', (req, res) => {
   res.type('text/plain').send(`User-agent: *\nAllow: /\nSitemap: ${publicBase(req)}/sitemap.xml\n`);
 });
 app.get('/sitemap.xml', (req, res) => {
   const base = publicBase(req);
-  const urls = ['/', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund'];
+  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/calculator', '/#/app/deals'];
   res.type('application/xml').send(
     '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     urls.map((u) => `  <url><loc>${base}${u}</loc></url>`).join('\n') + '\n</urlset>\n');
