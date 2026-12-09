@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{BRAND}} — Amazon Product Research &amp; PPC with Live Amazon Data</title>
 <meta name="description" content="{{BRAND}} researches Amazon like a seller: live SP-API catalog and pricing data, a transparent estimated opportunity score, and Ads API PPC analytics — wasted spend, winners, ACOS — from your own Amazon accounts.">
+<link rel="canonical" href="{{BASE}}/">
+<meta name="theme-color" content="#0d192a">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="{{BRAND}}">
 <meta property="og:title" content="{{BRAND}} — Amazon Product Research &amp; PPC">
@@ -12,11 +14,25 @@
 <meta property="og:url" content="{{BASE}}/">
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔎</text></svg>">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@graph":[
+{"@type":"SoftwareApplication","name":"{{BRAND}}","applicationCategory":"BusinessApplication","operatingSystem":"Web","url":"{{BASE}}/","description":"Amazon product research and PPC analytics from live Amazon SP-API and Ads API data: keyword and ASIN research, a transparent estimated opportunity score, price and rank tracking, and campaign analytics.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}},
+{"@type":"Organization","name":"{{BRAND}}","url":"{{BASE}}/"},
+{"@type":"FAQPage","mainEntity":[
+{"@type":"Question","name":"What does {{BRAND}} do?","acceptedAnswer":{"@type":"Answer","text":"{{BRAND}} is an Amazon product research and PPC analytics tool. It looks up live catalog, pricing and sales-rank data for keywords and ASINs, scores each product with a transparent estimated Opportunity Score, tracks price and rank history for ASINs you follow, and analyses your Amazon Ads campaigns for wasted spend and winning search terms."}},
+{"@type":"Question","name":"Where does {{BRAND}}'s data come from?","acceptedAnswer":{"@type":"Answer","text":"Every Amazon figure comes live from the official Amazon Selling Partner API (SP-API) and Amazon Ads API, using the seller's own connected Amazon accounts. {{BRAND}} never invents sales figures or backfills history."}},
+{"@type":"Question","name":"How does price and rank history work?","acceptedAnswer":{"@type":"Answer","text":"History starts the day you first track or view an ASIN. Each new snapshot is recorded from a live Amazon response. Past data is never backfilled or estimated."}},
+{"@type":"Question","name":"How much does {{BRAND}} cost?","acceptedAnswer":{"@type":"Answer","text":"{{BRAND}} has a free plan with a monthly allowance of live Amazon calls, and paid plans with higher call limits and larger watchlists. Paid plans are activated manually — no card is charged on this site. See the Pricing page for current plans."}}
+]}
+]}
+</script>
+<script>try{document.documentElement.setAttribute('data-theme',localStorage.getItem('lumza-theme')||'dark')}catch(e){document.documentElement.setAttribute('data-theme','dark')}</script>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <div id="announce" class="announce" hidden></div>
 <header id="topbar"></header>
+<aside id="sidebar" hidden></aside>
 <main id="view"><div class="wrap"><p class="muted">Loading…</p></div></main>
 <footer id="sitefoot"></footer>
 <script src="/app.js"></script>

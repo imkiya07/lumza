@@ -16,6 +16,27 @@ let PLANS = {};
 let me = null;
 let adminMe = null;
 
+/* Phase 1: light/dark theme, persisted in localStorage, default dark.
+ * The <head> inline script in index.html applies the saved theme
+ * before first paint; this keeps the toggle in sync afterwards. */
+function currentTheme() {
+  try { return localStorage.getItem('lumza-theme') || 'dark'; } catch (e) { return 'dark'; }
+}
+function applyTheme(t) {
+  const theme = t === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', theme);
+  try { localStorage.setItem('lumza-theme', theme); } catch (e) { /* ignore */ }
+  const btn = $('#themeToggle');
+  if (btn) btn.innerHTML = theme === 'light' ? '☀️ <span>Light theme</span>' : '🌙 <span>Dark theme</span>';
+}
+function sidebarCollapsed() {
+  try { return localStorage.getItem('lumza-sidebar-collapsed') === '1'; } catch (e) { return false; }
+}
+function applySidebarCollapsed(collapsed) {
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  try { localStorage.setItem('lumza-sidebar-collapsed', collapsed ? '1' : '0'); } catch (e) { /* ignore */ }
+}
+
 async function api(path, opts) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...(opts || {}) });
   let json = null;
@@ -37,17 +58,78 @@ function unavailableBox() {
   return `<div class="notice">This feature is temporarily unavailable right now. Please try again later.</div>`;
 }
 
+/* MarketLens nav groups for the app sidebar (Phase 1). */
+const SIDEBAR_GROUPS = [
+  ['WORKSPACE', [
+    ['#/app', 'Dashboard', '▦'],
+    ['#/app/research', 'Product Analysis', '🔎'],
+    ['#/app/finder', 'Product Finder', '🧭'],
+    ['#/app/deals', 'Deals Finder', '📉'],
+  ]],
+  ['SOURCING', [
+    ['#/app/calculator', 'Profit Calculator', '🧮'],
+    ['#/app/watchlist', 'Watchlist', '⭐'],
+    ['#/app/tracked', 'Tracked', '📈'],
+  ]],
+  ['MANAGEMENT', [
+    ['#/app/ppc', 'PPC', '🎯'],
+    ['#/app/billing', 'Billing', '💳'],
+    ['#/app/settings', 'Settings', '⚙️'],
+  ]],
+];
+function sidebarActiveKey() {
+  const parts = (location.hash || '#/').replace(/^#\//, '').split('/');
+  if (parts[0] !== 'app') return '#/app';
+  if (parts[1] === 'asin') return '#/app/research';
+  return `#/app${parts[1] ? '/' + parts[1] : ''}`;
+}
+function sidebarHtml() {
+  const active = sidebarActiveKey();
+  const b = esc(SITE.brandName);
+  return `<div class="sb-head"><a class="logo" href="#/app">${b.replace(/(\w+)$/, '<span>$1</span>')}</a>
+    <button id="sbCollapse" class="sb-btn" title="Collapse sidebar">☰</button></div>
+  <nav class="sb-nav">${SIDEBAR_GROUPS.map(([group, links]) => `<div class="sb-group">${group}</div>${links.map(([h, label, ico]) => `<a href="${h}" class="${h === active ? 'on' : ''}"><span class="sb-ico">${ico}</span><span class="sb-label">${label}</span></a>`).join('')}`).join('')}</nav>
+  <div class="sb-foot">
+    <button id="themeToggle" class="sb-btn wide">${currentTheme() === 'light' ? '☀️ <span>Light theme</span>' : '🌙 <span>Dark theme</span>'}</button>
+    <a href="#" id="sbLogout">Log out (${esc(me ? me.email : '')})</a>
+  </div>`;
+}
+async function doLogout() {
+  await api('/api/auth/logout', { method: 'POST' });
+  me = null;
+  document.body.classList.remove('app-layout', 'sidebar-collapsed');
+  location.hash = '#/';
+  route();
+}
+
 function renderChrome() {
   const b = esc(SITE.brandName);
-  $('#topbar').innerHTML = `<header class="site">
+  const appRoute = Boolean(me) && (location.hash || '#/').indexOf('#/app') === 0;
+  document.body.classList.toggle('app-layout', appRoute);
+  applySidebarCollapsed(sidebarCollapsed());
+  const sb = document.getElementById('sidebar');
+  if (appRoute) {
+    sb.hidden = false;
+    sb.innerHTML = sidebarHtml();
+    $('#sbCollapse').addEventListener('click', () => applySidebarCollapsed(!document.body.classList.contains('sidebar-collapsed')));
+    $('#themeToggle').addEventListener('click', () => applyTheme(currentTheme() === 'light' ? 'dark' : 'light'));
+    $('#sbLogout').addEventListener('click', async (e) => { e.preventDefault(); await doLogout(); });
+    $('#topbar').innerHTML = `<header class="site">
+      <a class="logo" href="#/app">${b.replace(/(\w+)$/, '<span>$1</span>')}</a>
+      <nav class="main"><span class="small muted">${esc(me.email)}</span><a href="#" id="logoutLink">Log out</a></nav></header>`;
+  } else {
+    sb.hidden = true;
+    sb.innerHTML = '';
+    $('#topbar').innerHTML = `<header class="site">
     <a class="logo" href="#/">${b.replace(/(\w+)$/, '<span>$1</span>')}</a>
     <nav class="main">
       <a href="#/">Home</a><a href="#/pricing">Pricing</a>
       ${me ? `<a href="#/app">Dashboard</a><a href="#/app/research">Research</a><a href="#/app/ppc">PPC</a><a href="#" id="logoutLink">Log out (${esc(me.email)})</a>`
            : `<a href="#/login">Log in</a><a class="btn small" href="#/signup">Start free</a>`}
     </nav></header>`;
+  }
   const lo = $('#logoutLink');
-  if (lo) lo.addEventListener('click', async (e) => { e.preventDefault(); await api('/api/auth/logout', { method: 'POST' }); me = null; location.hash = '#/'; route(); });
+  if (lo) lo.addEventListener('click', async (e) => { e.preventDefault(); await doLogout(); });
   $('#sitefoot').innerHTML = `<footer class="site"><div class="wrap">
     <p><b>${b}</b> — Amazon product research &amp; PPC, powered by live data from the official Amazon SP-API and Ads API.</p>
     <p><a href="#/privacy">Privacy Policy</a> · <a href="#/terms">Terms of Service</a> · <a href="#/refund">Refund &amp; Cancellation</a> · Support: <a href="mailto:${esc(SITE.supportEmail)}">${esc(SITE.supportEmail)}</a></p>
@@ -77,6 +159,12 @@ function homePage() {
       <div class="card"><h3>⭐ Ratings enrichment</h3><p>Optional Bright Data enrichment adds the rating and review counts SP-API doesn't provide.</p></div>
     </div>
     <h2 style="margin-top:36px">Plans</h2>${planCards()}
+    <div class="faq"><h2>Frequently asked questions</h2>
+      <details><summary>What does ${esc(SITE.brandName)} do?</summary><p>${esc(SITE.brandName)} is an Amazon product research and PPC analytics tool. It looks up live catalog, pricing and sales-rank data for keywords and ASINs, scores each product with a transparent estimated Opportunity Score, tracks price and rank history for ASINs you follow, and analyses your Amazon Ads campaigns for wasted spend and winning search terms.</p></details>
+      <details><summary>Where does the data come from?</summary><p>Every Amazon figure comes live from the official Amazon Selling Partner API (SP-API) and Amazon Ads API, using the seller's own connected Amazon accounts. ${esc(SITE.brandName)} never invents sales figures or backfills history.</p></details>
+      <details><summary>How does price and rank history work?</summary><p>History starts the day you first track or view an ASIN. Each new snapshot is recorded from a live Amazon response. Past data is never backfilled or estimated.</p></details>
+      <details><summary>How much does it cost?</summary><p>${esc(SITE.brandName)} has a free plan with a monthly allowance of live Amazon calls, and paid plans with higher call limits and larger watchlists. Paid plans are activated manually — no card is charged on this site. See the <a href="#/pricing">Pricing page</a> for current plans.</p></details>
+    </div>
   </div>`;
 }
 function legalPage(kind) {
@@ -149,15 +237,14 @@ function resetPage(token, admin) {
 }
 
 /* ------------------------------- dashboard -------------------------------- */
-function dashTabs(active) {
-  const t = (h, label) => `<a href="${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
-  return `<div class="tabs">${t('#/app', 'Overview')}${t('#/app/research', 'Research')}${t('#/app/ppc', 'PPC')}${t('#/app/watchlist', 'Watchlist')}${t('#/app/tracked', 'Tracked')}${t('#/app/billing', 'Billing')}${t('#/app/settings', 'Settings')}</div>`;
-}
+/* Phase 1: the in-page tab bar was replaced by the left sidebar
+ * (renderChrome). Kept as a no-op so older page code stays valid. */
+function dashTabs(active) { return ''; }
 function callsLine(calls) {
   return calls ? `<span class="small muted">Live Amazon calls this month: <b>${calls.used}/${calls.cap}</b> (${esc(calls.planName)})</span>` : '';
 }
 async function overviewPage() {
-  view.innerHTML = `<div class="wrap"><h1>Overview</h1>${dashTabs('#/app')}<div id="ov"><p class="muted">Loading…</p></div></div>`;
+  view.innerHTML = `<div class="wrap"><h1>Overview</h1><div id="ov"><p class="muted">Loading…</p></div></div>`;
   try {
     const o = await api('/api/overview');
     const prov = (o.providers || []).map((p) => `<span class="badge ${p.configured ? 'up' : 'down'}">${esc(p.name)}: ${p.configured ? 'live' : 'unavailable'}</span>`).join(' ');
@@ -208,7 +295,7 @@ function wireSaveButtons(box, itemsByAsin) {
   }));
 }
 async function researchPage() {
-  view.innerHTML = `<div class="wrap"><h1>Amazon product research</h1>${dashTabs('#/app/research')}
+  view.innerHTML = `<div class="wrap"><h1>Amazon product research</h1>
     ${providerConfigured('spapi') ? '' : unavailableBox()}
     <form id="sf" class="card"><div class="filters">
       <div class="f grow"><label>Keyword</label><input name="keyword" required placeholder="e.g. silicone kitchen utensils set"></div>
@@ -239,6 +326,297 @@ async function researchPage() {
     } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
   });
 }
+/* --------------------------- Product Finder ------------------------------- */
+/* Keyword search reusing POST /api/research/keyword; filters and sort run
+ * client-side on the live results — they never re-query Amazon.
+ * Keyword results carry no fulfillment (FBA/FBM) data: that only exists
+ * on an ASIN's detail page, from its live offers — so no fulfillment
+ * filter is offered here rather than a filter that could mislead. */
+async function finderPage() {
+  view.innerHTML = `<div class="wrap"><h1>Product Finder</h1>
+    <p class="small muted">Live SP-API catalog search, then filter and sort the live results right here. All figures are live data; the Opportunity Score is an estimate.</p>
+    ${providerConfigured('spapi') ? '' : unavailableBox()}
+    <form id="ff" class="card"><div class="filters">
+      <div class="f grow"><label>Keyword</label><input name="keyword" required placeholder="e.g. silicone kitchen utensils set"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Search live</button></div>
+    </div><p class="small muted">One live call per search.</p></form>
+    <div class="card" id="filterCard" hidden style="margin-top:14px">
+      <div class="filters">
+        <div class="f"><label>Min price ($)</label><input id="fMinPrice" type="number" min="0" step="0.01" placeholder="any"></div>
+        <div class="f"><label>Max price ($)</label><input id="fMaxPrice" type="number" min="0" step="0.01" placeholder="any"></div>
+        <div class="f"><label>Max BSR</label><input id="fMaxBsr" type="number" min="1" step="1" placeholder="any"></div>
+        <div class="f"><label>Min opportunity score</label><input id="fMinScore" type="number" min="0" max="100" step="1" placeholder="any"></div>
+        <div class="f"><label>Max offers</label><input id="fMaxOffers" type="number" min="0" step="1" placeholder="any"></div>
+        <div class="f"><label>Sort by</label><select id="fSort"><option value="relevance">Relevance</option><option value="price-asc">Price: low to high</option><option value="price-desc">Price: high to low</option><option value="rank-asc">Best rank</option><option value="score-desc">Opportunity score</option></select></div>
+      </div>
+      <p class="small muted">Keyword search results do not include fulfillment (FBA/FBM) data — that is only available on an ASIN's detail page, from its live offers.</p>
+    </div>
+    <div id="fres" style="margin-top:18px"></div></div>`;
+  let lastItems = [];
+  let lastKeyword = '';
+  let lastCalls = null;
+  const render = () => {
+    const box = $('#fres');
+    if (!lastKeyword) return;
+    const minP = Number($('#fMinPrice').value); const maxP = Number($('#fMaxPrice').value);
+    const maxBsr = Number($('#fMaxBsr').value); const minScore = Number($('#fMinScore').value);
+    const maxOff = Number($('#fMaxOffers').value);
+    const minC = Number.isFinite(minP) && minP > 0 ? Math.round(minP * 100) : null;
+    const maxC = Number.isFinite(maxP) && maxP > 0 ? Math.round(maxP * 100) : null;
+    let items = lastItems.filter((it) => {
+      if (minC != null && (it.priceCents == null || it.priceCents < minC)) return false;
+      if (maxC != null && (it.priceCents == null || it.priceCents > maxC)) return false;
+      if (Number.isFinite(maxBsr) && maxBsr > 0 && (it.bestRank == null || it.bestRank > maxBsr)) return false;
+      if (Number.isFinite(minScore) && minScore > 0 && (it.opportunity == null || it.opportunity.score == null || it.opportunity.score < minScore)) return false;
+      if (Number.isFinite(maxOff) && maxOff >= 0 && (it.totalOffers == null || it.totalOffers > maxOff)) return false;
+      return true;
+    });
+    const sort = $('#fSort').value;
+    const by = {
+      'price-asc': (a, b) => (a.priceCents == null ? Infinity : a.priceCents) - (b.priceCents == null ? Infinity : b.priceCents),
+      'price-desc': (a, b) => (b.priceCents == null ? -1 : b.priceCents) - (a.priceCents == null ? -1 : a.priceCents),
+      'rank-asc': (a, b) => (a.bestRank == null ? Infinity : a.bestRank) - (b.bestRank == null ? Infinity : b.bestRank),
+      'score-desc': (a, b) => ((b.opportunity && b.opportunity.score) == null ? -1 : b.opportunity.score) - ((a.opportunity && a.opportunity.score) == null ? -1 : a.opportunity.score),
+    }[sort];
+    if (by) items = [...items].sort(by);
+    const byAsin = {};
+    items.forEach((it) => { byAsin[it.asin] = it; });
+    box.innerHTML = `<p class="small muted">Showing ${num(items.length)} of ${num(lastItems.length)} live results for “${esc(lastKeyword)}”. ${callsLine(lastCalls)}</p>
+      ${items.length ? `<div class="grid">${items.map(researchCard).join('')}</div>` : '<p>No live results match those filters — loosen a filter to see more.</p>'}`;
+    wireSaveButtons(box, byAsin);
+  };
+  ['fMinPrice', 'fMaxPrice', 'fMaxBsr', 'fMinScore', 'fMaxOffers', 'fSort'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', render);
+  });
+  $('#ff').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kw = e.target.keyword.value.trim();
+    const box = $('#fres');
+    box.innerHTML = '<p class="muted">Searching Amazon live…</p>';
+    try {
+      const r = await api('/api/research/keyword', { method: 'POST', body: JSON.stringify({ keyword: kw }) });
+      lastItems = r.items || [];
+      lastKeyword = kw;
+      lastCalls = r.calls || null;
+      $('#filterCard').hidden = false;
+      render();
+    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+}
+
+/* ---------------------------- Deals Finder -------------------------------- */
+/* Price drops across tracked ASINs, measured against each ASIN's FIRST
+ * recorded snapshot. History starts the day tracking begins and is
+ * never backfilled — a drop only shows when two real snapshots exist. */
+async function dealsPage() {
+  view.innerHTML = `<div class="wrap"><h1>Deals Finder</h1>
+    <p class="small muted">Price drops across the ASINs you track, measured against each ASIN's first recorded snapshot. History starts the day tracking begins — it is never backfilled, so a drop is only shown when two real snapshots exist.</p>
+    <div id="dl"><p class="muted">Loading tracked ASINs…</p></div></div>`;
+  const box = $('#dl');
+  try {
+    const t = await api('/api/tracked');
+    if (!t.items.length) {
+      box.innerHTML = `<div class="card"><h3>No price history yet</h3><p>No price history yet — track an ASIN and history builds from today. Open any ASIN and tap “Track price &amp; rank”, then come back here: the first snapshot is recorded today, and later snapshots are compared against it.</p><p style="margin-top:10px"><a class="btn small" href="#/app/research">Research an ASIN</a></p></div>`;
+      return;
+    }
+    const rows = [];
+    let withHistory = 0;
+    for (const item of t.items) {
+      let h;
+      try { h = await api(`/api/asin/${encodeURIComponent(item.asin)}/history`); } catch (e) { continue; }
+      const pts = (h.points || []).filter((p) => p != null);
+      if (pts.length < 2) continue;
+      withHistory++;
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      const firstPrice = first.priceCents != null ? first.priceCents : first.buyboxCents;
+      const lastPrice = last.priceCents != null ? last.priceCents : last.buyboxCents;
+      if (firstPrice == null || lastPrice == null) continue;
+      const dropCents = firstPrice - lastPrice;
+      const dropPct = firstPrice > 0 ? Math.round((dropCents / firstPrice) * 10000) / 100 : null;
+      const rankChange = (first.bestRank != null && last.bestRank != null) ? last.bestRank - first.bestRank : null;
+      rows.push({ item, first, last, firstPrice, lastPrice, dropCents, dropPct, rankChange });
+    }
+    if (!withHistory) {
+      box.innerHTML = `<div class="card"><h3>No price history yet</h3><p>No price history yet — track an ASIN and history builds from today. Your tracked ASINs have only one snapshot each so far; a second snapshot is recorded the next time one is viewed or re-tracked.</p></div>`;
+      return;
+    }
+    const drops = rows.filter((r) => r.dropCents > 0).sort((a, b) => (b.dropPct || 0) - (a.dropPct || 0));
+    const flat = rows.filter((r) => r.dropCents <= 0);
+    const rowHtml = (r) => `<tr><td><a href="#/app/asin/${encodeURIComponent(r.item.asin)}">${esc(r.item.title || r.item.asin)}</a><br><span class="small muted">ASIN ${esc(r.item.asin)}</span></td>
+      <td class="num">${money(r.firstPrice)}<br><span class="small muted">${esc(String(r.first.capturedAt || '').slice(0, 10))}</span></td>
+      <td class="num">${money(r.lastPrice)}<br><span class="small muted">${esc(String(r.last.capturedAt || '').slice(0, 10))}</span></td>
+      <td class="num">${r.dropCents > 0 ? `<span class="growth-up">▼ ${money(r.dropCents)} (${r.dropPct}%)</span>` : r.dropCents < 0 ? `<span class="growth-down">▲ ${money(-r.dropCents)}</span>` : '<span class="muted">no change</span>'}</td>
+      <td class="num">${r.rankChange == null ? '—' : r.rankChange < 0 ? `<span class="growth-up">▼ ${num(-r.rankChange)} (better)</span>` : r.rankChange > 0 ? `<span class="growth-down">▲ ${num(r.rankChange)}</span>` : 'no change'}</td></tr>`;
+    box.innerHTML = `${drops.length ? `<div class="card" style="margin-bottom:16px"><h3>📉 Price drops — ${drops.length}</h3>
+      <table class="tbl"><tr><th>ASIN</th><th class="num">First price</th><th class="num">Current price</th><th class="num">Drop</th><th class="num">Rank change</th></tr>${drops.map(rowHtml).join('')}</table></div>`
+      : `<div class="card"><h3>No price drops yet</h3><p>No tracked ASIN is cheaper than its first recorded price. History is compared against each ASIN's first snapshot — nothing is backfilled, so drops only appear as real snapshots accumulate.</p></div>`}
+    ${flat.length ? `<div class="card"><h3>Tracked, no drop</h3><table class="tbl"><tr><th>ASIN</th><th class="num">First price</th><th class="num">Current price</th><th class="num">Change</th><th class="num">Rank change</th></tr>${flat.map(rowHtml).join('')}</table></div>` : ''}`;
+  } catch (e) { box.innerHTML = errBox(e); }
+}
+
+/* -------------------------- Profit Calculator ----------------------------- */
+/* Client-side reuse of the server's published fee tables
+ * (GET /api/calc/reference): the same referral matching and the same
+ * size-tier / weight-band rules as lib/fees.js, so manual estimates
+ * agree with the server's ASIN estimates. Everything is an estimate. */
+let CALC_REF = null;
+async function calcReference() {
+  if (CALC_REF) return CALC_REF;
+  CALC_REF = await api('/api/calc/reference');
+  return CALC_REF;
+}
+function referralFromReference(ref, categoryName, priceCents) {
+  const rules = (ref && ref.referral && ref.referral.rules) || [];
+  const hay = String(categoryName || '').toLowerCase();
+  for (const r of rules) {
+    if ((r.match || []).some((m) => hay.includes(String(m).toLowerCase()))) {
+      let pct = r.pct;
+      if (r.lowPrice && priceCents != null && priceCents <= r.lowPrice.thresholdCents) pct = r.lowPrice.pct;
+      return { pct, category: r.category, minFeeCents: r.minFeeCents, matched: true };
+    }
+  }
+  const d = (ref && ref.referral && ref.referral.default) || { pct: 15, minFeeCents: 30, category: 'Most categories (default)' };
+  return { pct: d.pct, category: d.category, minFeeCents: d.minFeeCents, matched: false };
+}
+function fbaFeeFromReference(ref, dims) {
+  const f = ref && ref.fba;
+  if (!f) return { feeCents: null, tier: null, reason: 'Fee tables are unavailable right now.' };
+  const L = Number(dims.lengthIn), W = Number(dims.widthIn), H = Number(dims.heightIn), wt = Number(dims.weightLb);
+  if (![L, W, H, wt].every((v) => Number.isFinite(v) && v > 0)) {
+    return { feeCents: null, tier: null, reason: 'Enter length, width, height and weight to estimate the FBA fee.' };
+  }
+  const lim = f.sizeTierLimits || {};
+  const ss = lim.smallStandard || {}, ls = lim.largeStandard || {}, lb = lim.largeBulky || {};
+  const sorted = [L, W, H].sort((a, b) => b - a);
+  const [longest, median, shortest] = sorted;
+  const dimWeightLb = Math.round(((L * W * H) / (f.dimWeightDivisor || 139)) * 1000) / 1000;
+  let tier;
+  if (longest <= ss.longestIn && median <= ss.medianIn && shortest <= ss.shortestIn && wt <= ss.maxWeightLb) tier = 'small-standard';
+  else if (longest <= ls.longestIn && median <= ls.medianIn && shortest <= ls.shortestIn && wt <= ls.maxWeightLb) tier = 'large-standard';
+  else if (longest <= lb.longestIn && wt <= lb.maxWeightLb) tier = 'large-bulky';
+  else if (wt <= 50) tier = 'extra-large-0-50';
+  else if (wt <= 70) tier = 'extra-large-50-70';
+  else if (wt <= 150) tier = 'extra-large-70-150';
+  else tier = 'extra-large-150-plus';
+  const billable = tier === 'small-standard' ? wt : Math.max(wt, dimWeightLb);
+  const band = (bands, v) => { for (const [max, fee] of bands || []) if (v <= max) return fee; return null; };
+  let fee = null;
+  if (tier === 'small-standard') fee = band(f.smallStandardBands, billable);
+  else if (tier === 'large-standard') {
+    fee = band(f.largeStandardBands, billable);
+    if (fee == null && billable <= 20) fee = f.largeStandardAbove3Lb.baseCents + f.largeStandardAbove3Lb.perHalfLbCents * Math.ceil((billable - 3) / 0.5);
+  } else if (tier === 'large-bulky') {
+    fee = f.largeBulky.baseCents + (billable > f.largeBulky.freeLb ? f.largeBulky.perLbCents * Math.ceil(billable - f.largeBulky.freeLb) : 0);
+  } else {
+    const fm = (f.extraLarge || {})[tier.replace('extra-large-', '')];
+    if (fm) fee = fm.baseCents + (billable > fm.freeLb ? fm.perLbCents * Math.ceil(billable - fm.freeLb) : 0);
+  }
+  if (fee == null) return { feeCents: null, tier, billableWeightLb: billable, reason: 'This item falls outside the published FBA fee bands.' };
+  return { feeCents: fee, tier, billableWeightLb: billable, dimWeightLb, reason: null };
+}
+function profitResultHtml(pr) {
+  if (!pr) return '<p class="small muted">No live price, so profit cannot be estimated.</p>';
+  const cls = pr.netProfit >= 0 ? 'growth-up' : 'growth-down';
+  return `<div class="stats">
+    <span>Net profit (estimate): <b class="${cls}">${money(pr.netProfit)}</b></span>
+    <span>Margin (estimate): <b>${pr.marginPct != null ? pr.marginPct + '%' : '—'}</b></span>
+    <span>ROI (estimate): <b>${pr.roiPct != null ? pr.roiPct + '%' : '—'}</b></span>
+    <span>Break-even price (estimate): <b>${money(pr.breakEvenPriceCents)}</b></span>
+    <span>Max buying cost @ 20% margin (estimate): <b>${money(pr.maxCostForTargetMargin)}</b></span></div>`;
+}
+async function calculatorPage() {
+  view.innerHTML = `<div class="wrap"><h1>Profit Calculator</h1>
+    <p class="small muted">All figures are <b>estimates</b> from Amazon's published 2025 fee schedule — your exact fees are in Seller Central.</p>
+    <div class="card"><h3>Mode A — From a live ASIN</h3>
+      <p class="small muted">Fetches the ASIN live and the server computes the profit block. Counts as one live call.</p>
+      <form id="calcA" class="formrow">
+        <label>ASIN<input name="asin" required placeholder="B08N5WRWNW" maxlength="10" style="text-transform:uppercase"></label>
+        <label>Your cost $<input name="cost" type="number" min="0" step="0.01" placeholder="0.00"></label>
+        <label>Inbound shipping $<input name="ship" type="number" min="0" step="0.01" placeholder="0.00"></label>
+        <label>Prep $<input name="prep" type="number" min="0" step="0.01" placeholder="0.00"></label>
+        <label>Storage $<input name="storage" type="number" min="0" step="0.01" placeholder="0.00"></label>
+        <label>&nbsp;<button class="btn small" type="submit">Calculate from live ASIN</button></label>
+      </form>
+      <div id="calcAOut"></div></div>
+    <div class="card" style="margin-top:16px"><h3>Mode B — Manual</h3>
+      <p class="small muted">No Amazon call — fees come from the published fee tables (<span id="calcRefState">loading…</span>).</p>
+      <form id="calcB">
+        <div class="formrow">
+          <label>Selling price $<input name="price" type="number" min="0" step="0.01" required placeholder="29.99"></label>
+          <label>Category<select name="category" id="calcCat"><option value="">Most categories (default)</option></select></label>
+        </div>
+        <div class="formrow">
+          <label>Length (in)<input name="len" type="number" min="0" step="0.01" placeholder="13.5"></label>
+          <label>Width (in)<input name="wid" type="number" min="0" step="0.01" placeholder="5.2"></label>
+          <label>Height (in)<input name="hei" type="number" min="0" step="0.01" placeholder="3.1"></label>
+          <label>Weight (lb)<input name="wt" type="number" min="0" step="0.01" placeholder="1.8"></label>
+        </div>
+        <div class="formrow">
+          <label>Your cost $<input name="cost" type="number" min="0" step="0.01" placeholder="0.00"></label>
+          <label>Inbound shipping $<input name="ship" type="number" min="0" step="0.01" placeholder="0.00"></label>
+          <label>Prep $<input name="prep" type="number" min="0" step="0.01" placeholder="0.00"></label>
+          <label>Storage $<input name="storage" type="number" min="0" step="0.01" placeholder="0.00"></label>
+        </div>
+        <p style="margin-top:12px"><button class="btn small" type="submit">Calculate estimate</button></p>
+      </form>
+      <div id="calcBOut"><p class="small muted">Enter a price and your costs to see the estimated profit, margin, ROI, break-even price and max buying cost.</p></div></div>
+  </div>`;
+  $('#calcA').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const asin = f.asin.value.trim().toUpperCase();
+    const q = new URLSearchParams();
+    const add = (k, v) => { const n = Number(v); if (Number.isFinite(n) && n > 0) q.set(k, String(n)); };
+    add('cost', f.cost.value); add('ship', f.ship.value); add('prep', f.prep.value); add('storage', f.storage.value);
+    const out = $('#calcAOut');
+    out.innerHTML = '<p class="muted small">Fetching the ASIN live…</p>';
+    try {
+      const r = await api(`/api/research/asin/${encodeURIComponent(asin)}${q.toString() ? `?${q.toString()}` : ''}`);
+      const p = r.product; const a = p.analysis || {};
+      const pr = a.profit;
+      out.innerHTML = `<p><b>${esc(p.title || asin)}</b> · ASIN ${esc(asin)} · live price ${money(p.currentPrice)}</p>
+        <table class="tbl">
+          <tr><td>Referral fee (estimate)${a.referralPct != null ? ` (${a.referralPct}% · ${esc(a.referralCategory || '')})` : ''}</td><td class="num">${a.referralFeeCents != null ? '−' + money(a.referralFeeCents) : '—'}</td></tr>
+          <tr><td>FBA fulfillment fee (estimate)${a.fbaTier ? ` (${esc(a.fbaTier)})` : ''}</td><td class="num">${a.fbaFeeCents != null ? '−' + money(a.fbaFeeCents) : '—'}</td></tr>
+          ${a.fbaFeeCents == null && a.fbaFeeReason ? `<tr><td colspan="2" class="small muted">${esc(a.fbaFeeReason)}</td></tr>` : ''}
+        </table>
+        ${pr ? profitResultHtml(pr) : '<p class="small muted">Enter your cost above to see the estimated net profit, margin, ROI, break-even price and max buying cost.</p>'}
+        <p class="small muted">Fees are estimates from Amazon's published fee schedule (2025). Profit = price − referral − FBA − storage − cost − shipping − prep.</p>`;
+    } catch (err) { out.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+  try {
+    const ref = await calcReference();
+    const sel = $('#calcCat');
+    sel.innerHTML = `<option value="">Most categories (default)</option>` + (ref.referral.rules || []).map((r) => `<option value="${esc(r.category)}">${esc(r.category)} — ${r.pct}%</option>`).join('');
+    $('#calcRefState').textContent = 'published fee tables loaded';
+  } catch (err) {
+    $('#calcRefState').textContent = 'fee tables unavailable — manual mode cannot run';
+  }
+  $('#calcB').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const out = $('#calcBOut');
+    const dollars = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : 0; };
+    const priceCents = dollars(f.price.value);
+    if (!priceCents) { out.innerHTML = '<p class="small muted">Enter a selling price to calculate.</p>'; return; }
+    let ref;
+    try { ref = await calcReference(); } catch (err) { out.innerHTML = errBox(err); return; }
+    const referral = referralFromReference(ref, f.category.value, priceCents);
+    const referralFee = Math.max(referral.minFeeCents, Math.round(priceCents * referral.pct / 100));
+    const fba = fbaFeeFromReference(ref, { lengthIn: f.len.value, widthIn: f.wid.value, heightIn: f.hei.value, weightLb: f.wt.value });
+    const pr = profitCalc(priceCents, dollars(f.cost.value), dollars(f.ship.value), dollars(f.prep.value), dollars(f.storage.value), referral.pct, referral.minFeeCents, fba.feeCents || 0);
+    out.innerHTML = `<table class="tbl">
+        <tr><td>Referral fee (estimate) (${referral.pct}% · ${esc(referral.category)}${referral.matched ? '' : ' — default, category not matched'})</td><td class="num">−${money(referralFee)}</td></tr>
+        <tr><td>FBA fulfillment fee (estimate)${fba.tier ? ` (${esc(fba.tier)})` : ''}</td><td class="num">${fba.feeCents != null ? '−' + money(fba.feeCents) : '—'}</td></tr>
+        ${fba.feeCents == null && fba.reason ? `<tr><td colspan="2" class="small muted">${esc(fba.reason)} The profit below is estimated without an FBA fee.</td></tr>` : ''}
+      </table>
+      ${profitResultHtml(pr)}
+      <p class="small muted">Fees are estimates from Amazon's published fee schedule (2025) via /api/calc/reference. Profit = price − referral − FBA − storage − cost − shipping − prep.</p>`;
+  });
+}
+
 /* Client-side mirror of lib/fees.js calculateProfit — same formulas,
  * so the profit panel recomputes instantly as the seller types, using
  * the referral % / FBA fee the server derived from the published fee
@@ -276,7 +654,7 @@ function lineChartSvg(points, getVal, color, formatVal) {
     <p class="small muted">${formatVal(min)} – ${formatVal(max)} · ${esc(String(pts[0].t).slice(0, 10))} → ${esc(String(pts[pts.length - 1].t).slice(0, 10))}</p>`;
 }
 async function asinPage(asin) {
-  view.innerHTML = `<div class="wrap"><p><a href="#/app/research">← Back to research</a></p><h1>ASIN ${esc(asin)}</h1>${dashTabs('#/app/research')}<div id="pd"><p class="muted">Loading live data…</p></div></div>`;
+  view.innerHTML = `<div class="wrap"><p><a href="#/app/research">← Back to research</a></p><h1>ASIN ${esc(asin)}</h1><div id="pd"><p class="muted">Loading live data…</p></div></div>`;
   try {
     const r = await api(`/api/research/asin/${encodeURIComponent(asin)}`);
     const p = r.product;
@@ -414,7 +792,7 @@ async function asinPage(asin) {
 
 /* ---------------------------------- PPC ----------------------------------- */
 async function ppcPage() {
-  view.innerHTML = `<div class="wrap"><h1>PPC — Amazon Ads</h1>${dashTabs('#/app/ppc')}
+  view.innerHTML = `<div class="wrap"><h1>PPC — Amazon Ads</h1>
     ${providerConfigured('ads') ? '' : unavailableBox()}
     <div class="card"><h3>Campaigns</h3>
       <div class="formrow">
@@ -520,7 +898,7 @@ function changeBadge(changeCents) {
     : `<span class="badge down">▲ ${money(changeCents)} since saved</span>`;
 }
 async function watchlistPage() {
-  view.innerHTML = `<div class="wrap"><h1>Watchlist</h1>${dashTabs('#/app/watchlist')}<div id="wl"><p class="muted">Loading…</p></div></div>`;
+  view.innerHTML = `<div class="wrap"><h1>Watchlist</h1><div id="wl"><p class="muted">Loading…</p></div></div>`;
   try {
     const r = await api('/api/watchlist');
     $('#wl').innerHTML = `<p class="small muted">${r.count} / ${r.limit} ASINs</p>` + (r.items.length ? `<div class="grid">${r.items.map((w) => `<div class="card">
@@ -549,7 +927,7 @@ async function watchlistPage() {
 
 /* ------------------------- tracked ASINs (history) ------------------------ */
 async function trackedPage() {
-  view.innerHTML = `<div class="wrap"><h1>Tracked ASINs</h1>${dashTabs('#/app/tracked')}
+  view.innerHTML = `<div class="wrap"><h1>Tracked ASINs</h1>
     <p class="small muted">Price and rank history is recorded whenever a tracked ASIN is viewed or re-tracked. History starts at the first capture — it is never backfilled.</p>
     <div id="tk"><p class="muted">Loading…</p></div></div>`;
   try {
@@ -576,7 +954,7 @@ async function trackedPage() {
 
 /* --------------------------- billing & settings ---------------------------- */
 async function billingPage() {
-  view.innerHTML = `<div class="wrap"><h1>Billing</h1>${dashTabs('#/app/billing')}<div id="bl"><p class="muted">Loading…</p></div></div>`;
+  view.innerHTML = `<div class="wrap"><h1>Billing</h1><div id="bl"><p class="muted">Loading…</p></div></div>`;
   try {
     const o = await api('/api/overview');
     $('#bl').innerHTML = `<div class="card"><h3>Current plan: ${esc(o.plan.name)}</h3>
@@ -596,7 +974,7 @@ async function billingPage() {
   } catch (e) { $('#bl').innerHTML = errBox(e); }
 }
 function settingsPage() {
-  view.innerHTML = `<div class="wrap"><h1>Settings</h1>${dashTabs('#/app/settings')}
+  view.innerHTML = `<div class="wrap"><h1>Settings</h1>
     <form class="form" id="pw" style="margin:0"><h3 style="margin-top:0">Change password</h3><div id="perr"></div>
       <label>Current password</label><input name="cur" type="password" required>
       <label>New password (8+ characters)</label><input name="next" type="password" required>
@@ -836,6 +1214,9 @@ function route() {
   if (parts[0] === 'app') {
     if (!me) { location.hash = '#/login'; return; }
     if (parts[1] === 'research') return researchPage();
+    if (parts[1] === 'finder') return finderPage();
+    if (parts[1] === 'deals') return dealsPage();
+    if (parts[1] === 'calculator') return calculatorPage();
     if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
     if (parts[1] === 'ppc') return ppcPage();
     if (parts[1] === 'watchlist') return watchlistPage();

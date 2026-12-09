@@ -111,3 +111,67 @@ table.tbl td.num,table.tbl th.num{text-align:right}
 select,input[type=number]{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:9px 10px;font-size:14px}
 .formrow{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:12px 0}
 .formrow label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}
+
+/* ---------------- Phase 1: light theme + app sidebar shell ---------------- */
+/* Dark is the default (variables on :root above). Light overrides live
+ * under html[data-theme="light"]; the toggle persists in localStorage. */
+html[data-theme="light"]{
+  --bg:#F4F7FB; --panel:#ffffff; --panel2:#EAF0F7; --line:#D3DEE9;
+  --text:#14283F; --muted:#5A6E84; --accent:#2684FF; --accent2:#18B6D9;
+  --good:#1E8E4F; --warn:#B7791F; --bad:#C0392B;
+}
+html[data-theme="light"] .err{background:#FDECEA;border-color:var(--bad);color:#8C1D18}
+html[data-theme="light"] .ok{background:#E6F4EA;border-color:var(--good);color:#14532D}
+html[data-theme="light"] .notice{background:#FFF4E0;border-color:var(--warn);color:#7A4A00}
+html[data-theme="light"] .badge.est{background:#EAF0F7;color:var(--muted)}
+html[data-theme="light"] .badge.new{background:#DCE9FB;color:#1D5FCC}
+html[data-theme="light"] .badge.up{background:#DDF2E4;color:#14532D}
+html[data-theme="light"] .badge.down{background:#FDECEA;color:#8C1D18}
+html[data-theme="light"] .score{background:#DCE9FB;color:#1D5FCC}
+html[data-theme="light"] .score.hi{background:#DDF2E4;color:#14532D}
+html[data-theme="light"] .score.mid{background:#FFF4E0;color:#7A4A00}
+html[data-theme="light"] .score.lo{background:#FDECEA;color:#8C1D18}
+html[data-theme="light"] tr.unread td{background:rgba(38,132,255,.06)}
+
+/* Left sidebar — only on logged-in app pages (body.app-layout). Public
+ * pages keep the existing top bar; the sidebar is hidden there. */
+#sidebar{display:none}
+body.app-layout #sidebar{
+  display:flex;flex-direction:column;position:fixed;left:0;top:0;bottom:0;width:232px;
+  background:var(--panel);border-right:1px solid var(--line);z-index:50;
+}
+body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-left:232px}
+.sb-head{display:flex;align-items:center;gap:8px;padding:14px 14px 10px;border-bottom:1px solid var(--line)}
+.sb-head .logo{flex:1;font-size:19px}
+.sb-btn{background:transparent;border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:6px 10px;font-size:14px;cursor:pointer}
+.sb-btn:hover{color:var(--text);border-color:var(--accent)}
+.sb-btn.wide{width:100%;text-align:left}
+.sb-nav{flex:1;overflow-y:auto;padding:10px 10px 16px}
+.sb-group{font-size:11px;font-weight:700;letter-spacing:.08em;color:var(--muted);text-transform:uppercase;padding:14px 10px 6px}
+.sb-nav a{display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:8px;color:var(--muted);font-size:14px}
+.sb-nav a:hover{color:var(--text);background:var(--panel2);text-decoration:none}
+.sb-nav a.on{background:var(--panel2);color:var(--text);border-left:3px solid var(--accent);padding-left:7px}
+.sb-ico{width:20px;text-align:center;flex:none}
+.sb-foot{border-top:1px solid var(--line);padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.sb-foot a{font-size:13px;color:var(--muted)}
+/* Collapsed: icons only. Narrow screens collapse automatically. */
+body.app-layout.sidebar-collapsed #sidebar{width:60px}
+body.app-layout.sidebar-collapsed #topbar,body.app-layout.sidebar-collapsed #view,body.app-layout.sidebar-collapsed #sitefoot{margin-left:60px}
+body.app-layout.sidebar-collapsed .sb-head .logo,body.app-layout.sidebar-collapsed .sb-group,
+body.app-layout.sidebar-collapsed .sb-label,body.app-layout.sidebar-collapsed .sb-foot .sb-btn span,
+body.app-layout.sidebar-collapsed .sb-foot a{display:none}
+body.app-layout.sidebar-collapsed .sb-nav a{justify-content:center;padding:10px 0}
+body.app-layout.sidebar-collapsed .sb-foot .sb-btn{text-align:center;padding:6px 0}
+@media (max-width:860px){
+  body.app-layout #sidebar{width:60px}
+  body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-left:60px}
+  body.app-layout .sb-head .logo,body.app-layout .sb-group,body.app-layout .sb-label,
+  body.app-layout .sb-foot .sb-btn span,body.app-layout .sb-foot a{display:none}
+  body.app-layout .sb-nav a{justify-content:center;padding:10px 0}
+  body.app-layout .sb-foot .sb-btn{text-align:center;padding:6px 0}
+}
+/* FAQ section on the public homepage */
+.faq{margin-top:36px}
+.faq details{margin:10px 0}
+.faq summary{font-size:15px}
+.faq p{color:var(--muted);font-size:14px;margin:8px 0 0}
