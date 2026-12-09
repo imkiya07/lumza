@@ -1,0 +1,26 @@
+# Lumza on Render — FREE plan (testing). NOT YET DEPLOYED — this file is
+# kept for parity with the sibling apps for when the owner chooses to
+# deploy.
+# Durability: the app runs against a Turso (libSQL) EMBEDDED REPLICA. The
+# local DB file in DATA_DIR is only a replica/cache; the Turso database
+# is the source of truth and the app syncs with it, so accounts/data
+# survive the Free plan's ephemeral filesystem (restarts and redeploys).
+# TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are set in the Render dashboard
+# (sync: false below keeps Blueprint syncs from wiping them) — never
+# commit their values here.
+services:
+  - type: web
+    name: lumza
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: DATA_DIR
+        value: /tmp/lumza-data
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false

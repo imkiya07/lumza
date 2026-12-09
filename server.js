@@ -1,0 +1,890 @@
+'use strict';
+/*
+ * Lumza — Amazon product research + PPC tool powered by the official
+ * Amazon Selling Partner API (Catalog + Product Pricing) and the Amazon
+ * Ads API (profiles, campaigns, Reporting v3), with optional Bright Data
+ * enrichment for ratings/review counts (Adbiyas Inc, Queens, New York,
+ * USA). Node + Express + libSQL. No build step. The brand name is a DB
+ * site setting (seeded "Lumza") — renaming it is an admin action, not a
+ * code change.
+ *
+ * Three areas: public site / customer workspace (real login) / separate
+ * admin.
+ *
+ * DATA HONESTY (a design rule, not a disclaimer): this app has NO Amazon
+ * data of its own and seeds none. Every product, price and ad number
+ * shown comes from a live call to Amazon using the admin's own API
+ * credentials (lib/amazon-*.js). An unconnected provider answers a plain
+ * generic "temporarily unavailable" state on the customer side — public
+ * pages never mention admin or API-key state. The Opportunity Score is
+ * a rule-based ESTIMATE computed from real API fields; it is labeled as
+ * an estimate everywhere it appears, with its factors shown.
+ */
+const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
+const { db } = require('./lib/db');
+const providersLib = require('./lib/providers');
+const spapi = require('./lib/amazon-spapi');
+const adsApi = require('./lib/amazon-ads');
+
+const PORT = process.env.PORT || 3000;
+
+/* ---------------------------------- plans ---------------------------------- */
+/* DB-driven (app_settings key 'plans'), seeded from these defaults on
+ * first boot. liveCallsPerMonth caps live Amazon API actions (research
+ * searches, ASIN lookups, enrichments, PPC reports). */
+const DEFAULT_PLANS = {
+  free:    { name: 'Free',    priceCents: 0,    liveCallsPerMonth: 10,  watchlistLimit: 5 },
+  starter: { name: 'Starter', priceCents: 1900, liveCallsPerMonth: 100, watchlistLimit: 25 },
+  growth:  { name: 'Growth',  priceCents: 4900, liveCallsPerMonth: 500, watchlistLimit: 100 },
+  pro:     { name: 'Pro',     priceCents: 9900, liveCallsPerMonth: 2000, watchlistLimit: 500 },
+};
+
+function loadPlans() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key='plans'").get();
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value);
+      const out = {};
+      for (const k of Object.keys(DEFAULT_PLANS)) {
+        const p = parsed[k] || {};
+        out[k] = {
+          name: typeof p.name === 'string' && p.name ? p.name : DEFAULT_PLANS[k].name,
+          priceCents: Number.isInteger(p.priceCents) && p.priceCents >= 0 ? p.priceCents : DEFAULT_PLANS[k].priceCents,
+          liveCallsPerMonth: Number.isInteger(p.liveCallsPerMonth) && p.liveCallsPerMonth >= 0 ? p.liveCallsPerMonth : DEFAULT_PLANS[k].liveCallsPerMonth,
+          watchlistLimit: Number.isInteger(p.watchlistLimit) && p.watchlistLimit >= 0 ? p.watchlistLimit : DEFAULT_PLANS[k].watchlistLimit,
+        };
+      }
+      return out;
+    } catch (e) { /* fall through to defaults */ }
+  }
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('plans', ?)").run(JSON.stringify(DEFAULT_PLANS));
+  return JSON.parse(JSON.stringify(DEFAULT_PLANS));
+}
+let PLANS = loadPlans();
+function savePlans(next) {
+  PLANS = next;
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('plans', ?)").run(JSON.stringify(PLANS));
+}
+
+/* ----------------------------- site settings ------------------------------- */
+const DEFAULT_SITE = { brandName: 'Lumza', registrationOpen: true, maintenanceMode: false, announcement: '', supportEmail: 'info@adbiyas.com' };
+function loadSite() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key='site'").get();
+  if (row) {
+    try {
+      const p = JSON.parse(row.value) || {};
+      return {
+        brandName: typeof p.brandName === 'string' && p.brandName ? p.brandName : DEFAULT_SITE.brandName,
+        registrationOpen: typeof p.registrationOpen === 'boolean' ? p.registrationOpen : DEFAULT_SITE.registrationOpen,
+        maintenanceMode: typeof p.maintenanceMode === 'boolean' ? p.maintenanceMode : DEFAULT_SITE.maintenanceMode,
+        announcement: typeof p.announcement === 'string' ? p.announcement.slice(0, 200) : DEFAULT_SITE.announcement,
+        supportEmail: typeof p.supportEmail === 'string' && p.supportEmail ? p.supportEmail : DEFAULT_SITE.supportEmail,
+      };
+    } catch (e) { /* fall through to defaults */ }
+  }
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('site', ?)").run(JSON.stringify(DEFAULT_SITE));
+  return { ...DEFAULT_SITE };
+}
+let SITE = loadSite();
+function saveSite(next) {
+  SITE = next;
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('site', ?)").run(JSON.stringify(SITE));
+}
+
+/* ---------------------------- provider settings ---------------------------- */
+/* Provider API keys live ONLY here (app_settings key 'providers'), server
+ * side. API responses expose per-field {set, last4} for secrets — never
+ * the value. Config shapes:
+ *   spapi:      { clientId, clientSecret, refreshToken, awsAccessKeyId,
+ *                 awsSecretAccessKey, sellerId, marketplaceId }
+ *   ads:        { clientId, clientSecret, refreshToken, profileId }
+ *   brightdata: { apiToken, datasetId }                                  */
+function loadProviderConfig() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key='providers'").get();
+  if (row) {
+    try {
+      const p = JSON.parse(row.value);
+      if (p && typeof p === 'object') return p;
+    } catch (e) { /* fall through */ }
+  }
+  return {};
+}
+let PROVIDER_CFG = loadProviderConfig();
+function saveProviderConfig(next) {
+  PROVIDER_CFG = next;
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('providers', ?)").run(JSON.stringify(PROVIDER_CFG));
+}
+function providerStatusList() {
+  return providersLib.PROVIDER_DEFS.map((def) => ({
+    id: def.id, name: def.name, kind: def.kind,
+    configured: providersLib.isConfigured(def, PROVIDER_CFG[def.id] || {}),
+  }));
+}
+function providerAdminList() {
+  return providersLib.PROVIDER_DEFS.map((def) => {
+    const cfg = PROVIDER_CFG[def.id] || {};
+    return {
+      id: def.id, name: def.name, kind: def.kind,
+      configured: providersLib.isConfigured(def, cfg),
+      fields: def.fields.map((f) => {
+        const v = typeof cfg[f.key] === 'string' ? cfg[f.key] : '';
+        if (f.type === 'select') {
+          return { key: f.key, label: f.label, type: 'select', options: f.options || [], set: true, value: v || f.default || '' };
+        }
+        return f.secret
+          ? { key: f.key, label: f.label, type: 'password', set: v.length > 0, last4: v ? v.slice(-4) : '' }
+          : { key: f.key, label: f.label, type: 'text', set: v.length > 0, value: v };
+      }),
+    };
+  });
+}
+/* Customer-facing "not connected" error: deliberately generic. Public
+ * pages must never mention admin screens or API keys (standing rule). */
+const NOT_CONNECTED_MESSAGE = 'This feature is temporarily unavailable right now. Please try again later.';
+function requireProvider(providerId) {
+  const def = providersLib.providerDef(providerId);
+  if (!def) throw new Error('That data provider is not available.');
+  const cfg = PROVIDER_CFG[def.id] || {};
+  if (!providersLib.isConfigured(def, cfg)) {
+    const err = new Error(NOT_CONNECTED_MESSAGE);
+    err.status = 503;
+    err.code = 'NOT_CONNECTED';
+    throw err;
+  }
+  return { def, cfg };
+}
+
+/* --------------------------------- helpers --------------------------------- */
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const isEmail = (v) => typeof v === 'string' && v.length <= 160 && EMAIL_RE.test(v.trim());
+const cleanEmail = (v) => String(v || '').trim().toLowerCase();
+const newToken = () => crypto.randomBytes(32).toString('hex');
+const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const intOrNull = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)));
+const centsOrNull = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)));
+const ASIN_RE = /^[A-Z0-9]{10}$/;
+const cleanAsin = (v) => {
+  const s = String(v || '').trim().toUpperCase();
+  return ASIN_RE.test(s) ? s : null;
+};
+
+function makeSession(kind, accountId) {
+  const token = newToken();
+  const expires = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  db.prepare('INSERT INTO sessions (token, kind, account_id, expires_at) VALUES (?,?,?,?)').run(token, kind, accountId, expires);
+  return token;
+}
+function sessionTokenFrom(req) {
+  const m = /(?:^|;\s*)es_session=([^;]+)/.exec(req.headers.cookie || '');
+  return m ? decodeURIComponent(m[1]) : null;
+}
+function sessionFrom(req, kind) {
+  const token = sessionTokenFrom(req);
+  if (!token) return null;
+  const s = db.prepare('SELECT * FROM sessions WHERE token=? AND kind=?').get(token, kind);
+  if (!s || s.expires_at < Date.now()) return null;
+  return s;
+}
+function setSessionCookie(res, token) {
+  res.setHeader('Set-Cookie', `es_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`);
+}
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', 'es_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+}
+function requireCustomer(req, res, next) {
+  const s = sessionFrom(req, 'customer');
+  if (!s) return res.status(401).json({ error: 'Please log in to continue.' });
+  const u = db.prepare('SELECT * FROM users WHERE id=?').get(s.account_id);
+  if (!u) return res.status(401).json({ error: 'Please log in to continue.' });
+  if (u.status === 'suspended') return res.status(403).json({ error: 'This account is suspended. Please contact support.' });
+  req.user = u;
+  next();
+}
+function requireAdmin(req, res, next) {
+  const s = sessionFrom(req, 'admin');
+  if (!s) return res.status(401).json({ error: 'Please log in to continue.' });
+  const a = db.prepare('SELECT * FROM admins WHERE id=?').get(s.account_id);
+  if (!a) return res.status(401).json({ error: 'Please log in to continue.' });
+  req.admin = a;
+  next();
+}
+function publicUser(u) {
+  return {
+    id: u.id, email: u.email, name: u.name, plan: u.plan, planStatus: u.plan_status,
+    planExpiresAt: u.plan_expires_at,
+    planRequested: u.plan_requested, createdAt: u.created_at,
+  };
+}
+function callsThisMonth(ownerId) {
+  return db.prepare("SELECT COUNT(*) AS n FROM search_calls WHERE owner_id=? AND created_at >= datetime('now','start of month')").get(ownerId).n;
+}
+function watchlistCount(ownerId) {
+  return db.prepare('SELECT COUNT(*) AS n FROM watchlist WHERE owner_id=?').get(ownerId).n;
+}
+
+/* --------------------------- plan activation ------------------------------- */
+function activatePlan(userId, planKey, durationDays) {
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(userId);
+  if (!user || !PLANS[planKey]) return null;
+  let expiresAt = null;
+  if (durationDays && Number(durationDays) > 0) {
+    expiresAt = new Date(Date.now() + Number(durationDays) * 24 * 3600 * 1000).toISOString();
+  }
+  db.prepare(`UPDATE users SET plan=?, plan_status='active', plan_expires_at=?,
+    plan_requested=NULL, plan_request_price_cents=NULL, plan_requested_at=NULL
+    WHERE id=?`).run(planKey, expiresAt, userId);
+  return db.prepare('SELECT * FROM users WHERE id=?').get(userId);
+}
+
+/* ---------------------------- password reset ------------------------------- */
+/* Same pattern as the sibling apps: the raw token is SHA-256-hashed at
+ * rest, links expire in 1 hour and are single-use, and /forgot ALWAYS
+ * answers the same generic 200 (no account enumeration). v1 has no email
+ * delivery wired: the reset link is logged server-side for the operator.
+ * When EXPOSE_RESET_TOKEN=1 (tests only) the token is also returned in
+ * the JSON so the flow can be exercised end-to-end. */
+function publicBase(req) {
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0];
+  return `${proto}://${req.headers.host}`;
+}
+function createReset(kind, email) {
+  const table = kind === 'admin' ? 'admins' : 'users';
+  const acct = db.prepare(`SELECT * FROM ${table} WHERE email=?`).get(email);
+  if (!acct) return null;
+  const raw = newToken();
+  db.prepare('DELETE FROM password_resets WHERE kind=? AND account_id=? AND used_at IS NULL').run(kind, acct.id);
+  db.prepare('INSERT INTO password_resets (kind, account_id, token_hash, expires_at) VALUES (?,?,?,?)')
+    .run(kind, acct.id, sha256(raw), Date.now() + 60 * 60 * 1000);
+  return raw;
+}
+function deliverResetLink(req, kind, email, raw) {
+  const link = `${publicBase(req)}/#/${kind === 'admin' ? 'admin-reset' : 'reset'}/${raw}`;
+  console.log(`[password-reset] ${kind} reset link for ${email}: ${link} (email delivery is not configured in v1 — link logged for the operator)`);
+}
+function consumeReset(kind, token, newPassword) {
+  const minLen = kind === 'admin' ? 10 : 8;
+  if (typeof newPassword !== 'string' || newPassword.length < minLen || newPassword.length > 72) {
+    return { error: `Password must be ${minLen}–72 characters.` };
+  }
+  const row = token
+    ? db.prepare('SELECT * FROM password_resets WHERE token_hash=? AND kind=?').get(sha256(token), kind)
+    : null;
+  if (!row || row.used_at || row.expires_at < Date.now()) {
+    return { error: 'This reset link is invalid or has expired. Please request a new one.' };
+  }
+  const table = kind === 'admin' ? 'admins' : 'users';
+  db.prepare(`UPDATE ${table} SET password_hash=? WHERE id=?`).run(bcrypt.hashSync(newPassword, 10), row.account_id);
+  db.prepare("UPDATE password_resets SET used_at=datetime('now') WHERE id=?").run(row.id);
+  db.prepare('DELETE FROM sessions WHERE kind=? AND account_id=?').run(kind, row.account_id);
+  return { ok: true };
+}
+
+/* ---------------------------------- app ------------------------------------ */
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+
+/* ------------------------------ public API --------------------------------- */
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+app.get('/api/site', (req, res) => res.json({
+  brandName: SITE.brandName, supportEmail: SITE.supportEmail,
+  announcement: SITE.announcement, registrationOpen: SITE.registrationOpen,
+  providers: providerStatusList(),
+}));
+app.get('/api/plans', (req, res) => res.json({ plans: PLANS }));
+app.get('/robots.txt', (req, res) => {
+  res.type('text/plain').send(`User-agent: *\nAllow: /\nSitemap: ${publicBase(req)}/sitemap.xml\n`);
+});
+app.get('/sitemap.xml', (req, res) => {
+  const base = publicBase(req);
+  const urls = ['/', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund'];
+  res.type('application/xml').send(
+    '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    urls.map((u) => `  <url><loc>${base}${u}</loc></url>`).join('\n') + '\n</urlset>\n');
+});
+
+/* ------------------------------ customer auth ------------------------------ */
+app.post('/api/auth/signup', (req, res) => {
+  if (!SITE.registrationOpen) return res.status(403).json({ error: 'Registration is currently closed.' });
+  const name = String((req.body && req.body.name) || '').trim().slice(0, 80);
+  const email = cleanEmail(req.body && req.body.email);
+  const password = req.body && req.body.password;
+  if (!isEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (typeof password !== 'string' || password.length < 8 || password.length > 72) {
+    return res.status(400).json({ error: 'Password must be 8–72 characters.' });
+  }
+  if (db.prepare('SELECT id FROM users WHERE email=?').get(email)) {
+    return res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
+  }
+  const info = db.prepare('INSERT INTO users (email, name, password_hash) VALUES (?,?,?)')
+    .run(email, name, bcrypt.hashSync(password, 10));
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(info.lastInsertRowid);
+  setSessionCookie(res, makeSession('customer', user.id));
+  res.status(201).json({ user: publicUser(user) });
+});
+app.post('/api/auth/login', (req, res) => {
+  const email = cleanEmail(req.body && req.body.email);
+  const password = String((req.body && req.body.password) || '');
+  const u = db.prepare('SELECT * FROM users WHERE email=?').get(email);
+  if (!u || !bcrypt.compareSync(password, u.password_hash)) {
+    if (!u && db.prepare('SELECT id FROM admins WHERE email=?').get(email)) {
+      return res.status(401).json({ error: 'This email is registered as an admin account — please use the admin login instead.' });
+    }
+    return res.status(401).json({ error: 'Email or password does not match our records.' });
+  }
+  if (u.status === 'suspended') return res.status(403).json({ error: 'This account is suspended. Please contact support.' });
+  setSessionCookie(res, makeSession('customer', u.id));
+  res.json({ user: publicUser(u) });
+});
+app.post('/api/auth/logout', (req, res) => {
+  const t = sessionTokenFrom(req);
+  if (t) db.prepare("DELETE FROM sessions WHERE token=? AND kind='customer'").run(t);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+app.get('/api/auth/me', requireCustomer, (req, res) => res.json({ user: publicUser(req.user) }));
+app.post('/api/auth/forgot', (req, res) => {
+  const email = cleanEmail(req.body && req.body.email);
+  const raw = isEmail(email) ? createReset('customer', email) : null;
+  if (raw) deliverResetLink(req, 'customer', email, raw);
+  const out = { ok: true, message: 'If an account exists for that email, a password reset link has been created.' };
+  if (raw && process.env.EXPOSE_RESET_TOKEN === '1') out.devResetToken = raw;
+  res.json(out);
+});
+app.post('/api/auth/reset', (req, res) => {
+  const r = consumeReset('customer', req.body && req.body.token, req.body && req.body.password);
+  if (r.error) return res.status(400).json({ error: r.error });
+  res.json({ ok: true });
+});
+app.post('/api/auth/change-password', requireCustomer, (req, res) => {
+  const cur = String((req.body && req.body.currentPassword) || '');
+  const next = req.body && req.body.newPassword;
+  if (!bcrypt.compareSync(cur, req.user.password_hash)) return res.status(400).json({ error: 'Current password is incorrect.' });
+  if (typeof next !== 'string' || next.length < 8 || next.length > 72) return res.status(400).json({ error: 'New password must be 8–72 characters.' });
+  db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(next, 10), req.user.id);
+  res.json({ ok: true });
+});
+
+/* ------------------------- live-call allowance ----------------------------- */
+function callState(user) {
+  const plan = PLANS[user.plan] || PLANS.free;
+  const used = callsThisMonth(user.id);
+  return { used, cap: plan.liveCallsPerMonth, remaining: Math.max(0, plan.liveCallsPerMonth - used), planName: plan.name };
+}
+function capError(st) {
+  return {
+    status: 402,
+    body: {
+      error: `You have used all ${st.cap} live Amazon calls included in your ${st.planName} plan this month (${st.used}/${st.cap}). The allowance resets on the 1st, or upgrade your plan for more.`,
+      code: 'CALL_LIMIT', calls: st,
+    },
+  };
+}
+function checkCap(req, res) {
+  const st = callState(req.user);
+  if (st.remaining <= 0) { const c = capError(st); res.status(c.status).json(c.body); return null; }
+  return st;
+}
+function recordCall(userId, provider, keyword) {
+  db.prepare('INSERT INTO search_calls (owner_id, provider, keyword) VALUES (?,?,?)').run(userId, provider, keyword || '');
+}
+function providerOr503(req, res, providerId) {
+  try { return requireProvider(providerId); } catch (e) {
+    res.status(e.status || 503).json({ error: e.message, code: e.code });
+    return null;
+  }
+}
+
+app.get('/api/overview', requireCustomer, (req, res) => {
+  const plan = PLANS[req.user.plan] || PLANS.free;
+  res.json({
+    user: publicUser(req.user),
+    plan: { key: req.user.plan, ...plan },
+    calls: callState(req.user),
+    watchlist: { count: watchlistCount(req.user.id), limit: plan.watchlistLimit },
+    providers: providerStatusList(),
+  });
+});
+
+/* -------------------------------- research --------------------------------- */
+/*
+ * Keyword research: SP-API Catalog search, then ONE batched Competitive
+ * Pricing call for the page's ASINs (price, offer counts, pricing-side
+ * sales ranks). The Opportunity Score merges the two — every input is a
+ * real API field; the score itself is a labeled estimate.
+ */
+app.post('/api/research/keyword', requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const keyword = String(b.keyword || '').trim().slice(0, 120);
+  if (!keyword) return res.status(400).json({ error: 'Enter a keyword to search.' });
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  if (!checkCap(req, res)) return;
+  const pageSize = Math.min(20, Math.max(1, intOrNull(b.pageSize) || 20));
+  try {
+    const found = await spapi.catalogSearch(provider.cfg, keyword, pageSize);
+    let pricing = {};
+    if (found.items.length) {
+      try {
+        pricing = await spapi.competitivePricing(provider.cfg, found.items.map((i) => i.asin));
+      } catch (e) { pricing = {}; /* catalog results still stand on their own */ }
+    }
+    const items = found.items.map((it) => {
+      const p = pricing[it.asin] || null;
+      const priceCents = p ? p.priceCents : null;
+      const totalOffers = p ? p.totalOffers : null;
+      const bestRank = it.bestRank != null ? it.bestRank : (p ? p.bestRank : null);
+      return {
+        ...it,
+        priceCents,
+        listingPriceCents: p ? p.listingPriceCents : null,
+        shippingCents: p ? p.shippingCents : null,
+        currency: p ? p.currency : 'USD',
+        totalOffers,
+        offerCounts: p ? p.offerCounts : null,
+        bestRank,
+        opportunity: providersLib.opportunityScore({ bestRank, bestRankTitle: it.bestRankTitle, reviewCount: null, totalOffers, priceCents }),
+      };
+    });
+    recordCall(req.user.id, 'spapi', keyword);
+    res.json({ keyword, total: found.total, items, calls: callState(req.user) });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon request failed.' });
+  }
+});
+
+/* ASIN lookup: full catalog record + competitive pricing + item offers. */
+app.get('/api/research/asin/:asin', requireCustomer, async (req, res) => {
+  const asin = cleanAsin(req.params.asin);
+  if (!asin) return res.status(400).json({ error: 'That does not look like a valid ASIN (10 letters/digits).' });
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  if (!checkCap(req, res)) return;
+  try {
+    const item = await spapi.catalogGetItem(provider.cfg, asin);
+    let pricing = null;
+    let offers = null;
+    try {
+      const batch = await spapi.competitivePricing(provider.cfg, [asin]);
+      pricing = batch[asin] || null;
+    } catch (e) { pricing = null; }
+    try {
+      offers = await spapi.itemOffers(provider.cfg, asin);
+    } catch (e) { offers = null; }
+    const priceCents = pricing ? pricing.priceCents : null;
+    const totalOffers = pricing ? pricing.totalOffers : (offers ? offers.totalOfferCount : null);
+    const bestRank = item.bestRank != null ? item.bestRank : (pricing ? pricing.bestRank : null);
+    recordCall(req.user.id, 'spapi', asin);
+    res.json({
+      product: {
+        ...item,
+        bestRank,
+        pricing,
+        offers,
+        opportunity: providersLib.opportunityScore({ bestRank, bestRankTitle: item.bestRankTitle, reviewCount: null, totalOffers, priceCents }),
+      },
+      enrichment: { available: providersLib.isConfigured(providersLib.providerDef('brightdata'), PROVIDER_CFG.brightdata || {}) },
+      calls: callState(req.user),
+    });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon request failed.' });
+  }
+});
+
+/* Optional Bright Data enrichment: rating + review count for one ASIN —
+ * the two fields SP-API does not provide. Honest not-configured state
+ * when the admin has not connected Bright Data. */
+app.post('/api/research/asin/:asin/enrich', requireCustomer, async (req, res) => {
+  const asin = cleanAsin(req.params.asin);
+  if (!asin) return res.status(400).json({ error: 'That does not look like a valid ASIN (10 letters/digits).' });
+  const provider = providerOr503(req, res, 'brightdata');
+  if (!provider) return;
+  if (!checkCap(req, res)) return;
+  try {
+    const enrichment = await providersLib.brightDataEnrich(provider.cfg, asin);
+    recordCall(req.user.id, 'brightdata', asin);
+    res.json({ asin, enrichment, calls: callState(req.user) });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Enrichment request failed.' });
+  }
+});
+
+/* ----------------------------------- PPC ----------------------------------- */
+app.get('/api/ppc/profiles', requireCustomer, async (req, res) => {
+  const provider = providerOr503(req, res, 'ads');
+  if (!provider) return;
+  try {
+    const profiles = await adsApi.listProfiles(provider.cfg);
+    res.json({ profiles, configuredProfileId: provider.cfg.profileId || '' });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon Ads request failed.' });
+  }
+});
+app.get('/api/ppc/campaigns', requireCustomer, async (req, res) => {
+  const provider = providerOr503(req, res, 'ads');
+  if (!provider) return;
+  try {
+    const out = await adsApi.listCampaigns(provider.cfg, req.query.profileId || undefined);
+    res.json(out);
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon Ads request failed.' });
+  }
+});
+/* The one Ads write: enable/pause a campaign. The frontend confirms with
+ * the user before calling; the server re-validates the state value. */
+app.post('/api/ppc/campaigns/state', requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const campaignId = String(b.campaignId || '').trim();
+  const state = String(b.state || '').toUpperCase();
+  if (!campaignId) return res.status(400).json({ error: 'A campaign id is required.' });
+  if (state !== 'ENABLED' && state !== 'PAUSED') return res.status(400).json({ error: 'State must be ENABLED or PAUSED.' });
+  const provider = providerOr503(req, res, 'ads');
+  if (!provider) return;
+  try {
+    const out = await adsApi.setCampaignState(provider.cfg, b.profileId || undefined, campaignId, state);
+    res.json({ ok: true, ...out });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon Ads request failed.' });
+  }
+});
+/*
+ * Performance report (Reporting v3): creates the report, polls until
+ * Amazon finishes it, downloads and computes CTR/CPC/ACOS/ROAS. For
+ * search-term reports it also derives the Wasted Spend list and the
+ * Winners list. Bid suggestions are rule-based SUGGESTIONS — labelled as
+ * such, never applied.
+ */
+app.post('/api/ppc/report', requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const type = b.type === 'searchTerms' ? 'searchTerms' : 'campaigns';
+  const days = [7, 30, 60].includes(Number(b.days)) ? Number(b.days) : 30;
+  const targetAcosPct = Math.min(200, Math.max(1, Number(b.targetAcosPct) || 30));
+  const wasteThresholdCents = Math.max(0, centsOrNull(b.wasteThresholdCents) != null ? centsOrNull(b.wasteThresholdCents) : 1000);
+  const provider = providerOr503(req, res, 'ads');
+  if (!provider) return;
+  if (!checkCap(req, res)) return;
+  try {
+    const report = await adsApi.fetchReport(provider.cfg, b.profileId || undefined, type, days);
+    recordCall(req.user.id, 'ads', `report:${type}:${days}d`);
+    const rows = report.rows.map(providersLib.withMetrics);
+    const summary = providersLib.summarizeRows(report.rows);
+    const out = {
+      type, days, startDate: report.startDate, endDate: report.endDate,
+      profileId: report.profileId, summary, rows,
+      targetAcosPct,
+      calls: callState(req.user),
+    };
+    if (type === 'searchTerms') {
+      out.wasted = providersLib.wastedSpend(report.rows, wasteThresholdCents / 100);
+      out.winners = providersLib.winners(report.rows, targetAcosPct);
+    } else {
+      out.suggestions = rows.map((r) => ({
+        campaignId: r.campaignId, campaignName: r.campaignName,
+        ...providersLib.bidSuggestion(r, targetAcosPct),
+      }));
+    }
+    res.json(out);
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon Ads report failed.' });
+  }
+});
+
+/* ------------------------------- watchlist --------------------------------- */
+function watchlistOut(w) {
+  const change = (snap, last) => (snap != null && last != null ? last - snap : null);
+  return {
+    id: w.id, asin: w.external_id, title: w.title,
+    imageUrl: w.image_url, productUrl: w.product_url, brand: w.brand,
+    priceSnapshotCents: w.price_snapshot_cents, rankSnapshot: w.rank_snapshot,
+    priceLastCents: w.price_last_cents, rankLast: w.rank_last,
+    priceChangeCents: change(w.price_snapshot_cents, w.price_last_cents),
+    rankChange: change(w.rank_snapshot, w.rank_last),
+    lastCheckedAt: w.last_checked_at, createdAt: w.created_at,
+  };
+}
+app.get('/api/watchlist', requireCustomer, (req, res) => {
+  const rows = db.prepare('SELECT * FROM watchlist WHERE owner_id=? ORDER BY created_at DESC').all(req.user.id);
+  const plan = PLANS[req.user.plan] || PLANS.free;
+  res.json({ items: rows.map(watchlistOut), count: rows.length, limit: plan.watchlistLimit });
+});
+app.post('/api/watchlist', requireCustomer, (req, res) => {
+  const b = req.body || {};
+  const asin = cleanAsin(b.asin || b.externalId);
+  if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
+  const existing = db.prepare('SELECT * FROM watchlist WHERE owner_id=? AND external_id=?').get(req.user.id, asin);
+  if (existing) return res.json({ item: watchlistOut(existing), alreadySaved: true });
+  const plan = PLANS[req.user.plan] || PLANS.free;
+  if (watchlistCount(req.user.id) >= plan.watchlistLimit) {
+    return res.status(402).json({
+      error: `Your ${plan.name} plan watchlist holds up to ${plan.watchlistLimit} ASINs. Remove one or upgrade to save more.`,
+      code: 'WATCHLIST_LIMIT',
+    });
+  }
+  const info = db.prepare(`INSERT INTO watchlist
+    (owner_id, external_id, title, image_url, product_url, brand,
+     price_snapshot_cents, rank_snapshot, price_last_cents, rank_last, last_checked_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))`)
+    .run(req.user.id, asin, String(b.title || '').slice(0, 300),
+      b.imageUrl ? String(b.imageUrl).slice(0, 1000) : null,
+      `https://www.amazon.com/dp/${asin}`,
+      b.brand ? String(b.brand).slice(0, 120) : null,
+      centsOrNull(b.priceCents), intOrNull(b.bestRank),
+      centsOrNull(b.priceCents), intOrNull(b.bestRank));
+  res.status(201).json({ item: watchlistOut(db.prepare('SELECT * FROM watchlist WHERE id=?').get(info.lastInsertRowid)) });
+});
+app.post('/api/watchlist/:id/refresh', requireCustomer, async (req, res) => {
+  const w = db.prepare('SELECT * FROM watchlist WHERE id=? AND owner_id=?').get(req.params.id, req.user.id);
+  if (!w) return res.status(404).json({ error: 'Watchlist item not found.' });
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  try {
+    const batch = await spapi.competitivePricing(provider.cfg, [w.external_id]);
+    const p = batch[w.external_id] || null;
+    db.prepare(`UPDATE watchlist SET price_last_cents=COALESCE(?, price_last_cents),
+      rank_last=COALESCE(?, rank_last), last_checked_at=datetime('now') WHERE id=?`)
+      .run(p ? p.priceCents : null, p ? p.bestRank : null, w.id);
+    res.json({ item: watchlistOut(db.prepare('SELECT * FROM watchlist WHERE id=?').get(w.id)) });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon request failed.' });
+  }
+});
+app.delete('/api/watchlist/:id', requireCustomer, (req, res) => {
+  const info = db.prepare('DELETE FROM watchlist WHERE id=? AND owner_id=?').run(req.params.id, req.user.id);
+  if (!info.changes) return res.status(404).json({ error: 'Watchlist item not found.' });
+  res.json({ ok: true });
+});
+
+/* --------------------------------- billing --------------------------------- */
+/* Manual activation only: the customer requests a plan, the admin
+ * activates it after payment is arranged off-platform. No fake checkout. */
+app.post('/api/billing/request-plan', requireCustomer, (req, res) => {
+  const planKey = String((req.body && req.body.plan) || '');
+  if (!PLANS[planKey] || planKey === 'free') return res.status(400).json({ error: 'Choose a paid plan to request.' });
+  db.prepare(`UPDATE users SET plan_requested=?, plan_request_price_cents=?, plan_requested_at=datetime('now') WHERE id=?`)
+    .run(planKey, PLANS[planKey].priceCents, req.user.id);
+  res.json({ ok: true, plan: planKey, finalPriceCents: PLANS[planKey].priceCents });
+});
+
+/* ---------------------------------- admin ---------------------------------- */
+app.get('/api/admin/status', (req, res) => {
+  const n = db.prepare('SELECT COUNT(*) AS n FROM admins').get().n;
+  res.json({ setupRequired: n === 0 });
+});
+app.post('/api/admin/setup', (req, res) => {
+  const n = db.prepare('SELECT COUNT(*) AS n FROM admins').get().n;
+  if (n > 0) return res.status(403).json({ error: 'Admin setup is already complete.' });
+  const email = cleanEmail(req.body && req.body.email);
+  const password = req.body && req.body.password;
+  if (!isEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (typeof password !== 'string' || password.length < 10 || password.length > 72) {
+    return res.status(400).json({ error: 'Admin password must be 10–72 characters.' });
+  }
+  const info = db.prepare('INSERT INTO admins (email, password_hash) VALUES (?,?)').run(email, bcrypt.hashSync(password, 10));
+  setSessionCookie(res, makeSession('admin', info.lastInsertRowid));
+  res.status(201).json({ ok: true });
+});
+app.post('/api/admin/login', (req, res) => {
+  const email = cleanEmail(req.body && req.body.email);
+  const password = String((req.body && req.body.password) || '');
+  const a = db.prepare('SELECT * FROM admins WHERE email=?').get(email);
+  if (!a || !bcrypt.compareSync(password, a.password_hash)) {
+    if (!a && db.prepare('SELECT id FROM users WHERE email=?').get(email)) {
+      return res.status(401).json({ error: 'This email is registered as a customer account — please use the customer login instead.' });
+    }
+    return res.status(401).json({ error: 'Email or password does not match our records.' });
+  }
+  setSessionCookie(res, makeSession('admin', a.id));
+  res.json({ ok: true, email: a.email });
+});
+app.post('/api/admin/logout', requireAdmin, (req, res) => {
+  const t = sessionTokenFrom(req);
+  if (t) db.prepare("DELETE FROM sessions WHERE token=? AND kind='admin'").run(t);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+app.get('/api/admin/me', requireAdmin, (req, res) => res.json({ email: req.admin.email }));
+app.post('/api/admin/forgot', (req, res) => {
+  const email = cleanEmail(req.body && req.body.email);
+  const raw = isEmail(email) ? createReset('admin', email) : null;
+  if (raw) deliverResetLink(req, 'admin', email, raw);
+  const out = { ok: true, message: 'If an account exists for that email, a password reset link has been created.' };
+  if (raw && process.env.EXPOSE_RESET_TOKEN === '1') out.devResetToken = raw;
+  res.json(out);
+});
+app.post('/api/admin/reset', (req, res) => {
+  const r = consumeReset('admin', req.body && req.body.token, req.body && req.body.password);
+  if (r.error) return res.status(400).json({ error: r.error });
+  res.json({ ok: true });
+});
+app.post('/api/admin/change-password', requireAdmin, (req, res) => {
+  const cur = String((req.body && req.body.currentPassword) || '');
+  const next = req.body && req.body.newPassword;
+  if (!bcrypt.compareSync(cur, req.admin.password_hash)) return res.status(400).json({ error: 'Current password is incorrect.' });
+  if (typeof next !== 'string' || next.length < 10 || next.length > 72) return res.status(400).json({ error: 'New password must be 10–72 characters.' });
+  db.prepare('UPDATE admins SET password_hash=? WHERE id=?').run(bcrypt.hashSync(next, 10), req.admin.id);
+  res.json({ ok: true });
+});
+app.get('/api/admin/stats', requireAdmin, (req, res) => {
+  const users = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
+  const paidUsers = db.prepare("SELECT COUNT(*) AS n FROM users WHERE plan<>'free' AND plan_status='active'").get().n;
+  const callsMonth = db.prepare("SELECT COUNT(*) AS n FROM search_calls WHERE created_at >= datetime('now','start of month')").get().n;
+  const watchlistItems = db.prepare('SELECT COUNT(*) AS n FROM watchlist').get().n;
+  const pendingRequests = db.prepare('SELECT COUNT(*) AS n FROM users WHERE plan_requested IS NOT NULL').get().n;
+  res.json({
+    users, paidUsers, liveCallsThisMonth: callsMonth, watchlistItems,
+    pendingPlanRequests: pendingRequests,
+    providers: providerStatusList(),
+  });
+});
+function adminCustomerRow(u) {
+  return {
+    id: u.id, email: u.email, name: u.name, plan: u.plan, planStatus: u.plan_status,
+    status: u.status, planExpiresAt: u.plan_expires_at,
+    planRequested: u.plan_requested, planRequestPriceCents: u.plan_request_price_cents,
+    adminNote: u.admin_note, createdAt: u.created_at,
+    callsThisMonth: callsThisMonth(u.id), watchlistCount: watchlistCount(u.id),
+  };
+}
+app.get('/api/admin/customers', requireAdmin, (req, res) => {
+  const q = String(req.query.q || '').trim();
+  const rows = q
+    ? db.prepare('SELECT * FROM users WHERE email LIKE ? OR name LIKE ? ORDER BY created_at DESC LIMIT 200').all(`%${q}%`, `%${q}%`)
+    : db.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 200').all();
+  res.json({ customers: rows.map(adminCustomerRow) });
+});
+app.get('/api/admin/customers/:id', requireAdmin, (req, res) => {
+  const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id);
+  if (!u) return res.status(404).json({ error: 'Customer not found.' });
+  res.json({ customer: adminCustomerRow(u) });
+});
+app.post('/api/admin/customers/:id/plan', requireAdmin, (req, res) => {
+  const planKey = String((req.body && req.body.plan) || '');
+  if (!PLANS[planKey]) return res.status(400).json({ error: 'Unknown plan.' });
+  const durationDays = req.body && req.body.durationDays != null ? Number(req.body.durationDays) : null;
+  const updated = activatePlan(Number(req.params.id), planKey, durationDays);
+  if (!updated) return res.status(404).json({ error: 'Customer not found.' });
+  res.json({ customer: adminCustomerRow(updated) });
+});
+app.post('/api/admin/customers/:id/status', requireAdmin, (req, res) => {
+  const status = req.body && req.body.status === 'suspended' ? 'suspended' : 'active';
+  const info = db.prepare('UPDATE users SET status=? WHERE id=?').run(status, req.params.id);
+  if (!info.changes) return res.status(404).json({ error: 'Customer not found.' });
+  if (status === 'suspended') db.prepare("DELETE FROM sessions WHERE kind='customer' AND account_id=?").run(req.params.id);
+  res.json({ ok: true, status });
+});
+app.post('/api/admin/customers/:id/note', requireAdmin, (req, res) => {
+  const note = String((req.body && req.body.note) || '').slice(0, 500);
+  const info = db.prepare('UPDATE users SET admin_note=? WHERE id=?').run(note, req.params.id);
+  if (!info.changes) return res.status(404).json({ error: 'Customer not found.' });
+  res.json({ ok: true });
+});
+app.delete('/api/admin/customers/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare('DELETE FROM watchlist WHERE owner_id=?').run(id);
+  db.prepare('DELETE FROM search_calls WHERE owner_id=?').run(id);
+  db.prepare("DELETE FROM sessions WHERE kind='customer' AND account_id=?").run(id);
+  const info = db.prepare('DELETE FROM users WHERE id=?').run(id);
+  if (!info.changes) return res.status(404).json({ error: 'Customer not found.' });
+  res.json({ ok: true });
+});
+app.get('/api/admin/plans', requireAdmin, (req, res) => res.json({ plans: PLANS }));
+app.put('/api/admin/plans', requireAdmin, (req, res) => {
+  const incoming = (req.body && req.body.plans) || {};
+  const next = {};
+  for (const k of Object.keys(DEFAULT_PLANS)) {
+    const p = incoming[k];
+    if (!p) return res.status(400).json({ error: `Missing plan "${k}".` });
+    const clean = {
+      name: String(p.name || '').trim().slice(0, 40),
+      priceCents: Math.round(Number(p.priceCents)),
+      liveCallsPerMonth: Math.round(Number(p.liveCallsPerMonth)),
+      watchlistLimit: Math.round(Number(p.watchlistLimit)),
+    };
+    if (!clean.name) return res.status(400).json({ error: `Plan "${k}" needs a name.` });
+    for (const f of ['priceCents', 'liveCallsPerMonth', 'watchlistLimit']) {
+      if (!Number.isFinite(clean[f]) || clean[f] < 0) return res.status(400).json({ error: `Plan "${k}" field ${f} must be a number, 0 or more.` });
+    }
+    next[k] = clean;
+  }
+  savePlans(next);
+  res.json({ plans: PLANS });
+});
+app.get('/api/admin/site', requireAdmin, (req, res) => res.json({ site: SITE }));
+app.put('/api/admin/site', requireAdmin, (req, res) => {
+  const b = (req.body && req.body.site) || {};
+  const next = {
+    brandName: typeof b.brandName === 'string' && b.brandName.trim() ? b.brandName.trim().slice(0, 60) : SITE.brandName,
+    supportEmail: typeof b.supportEmail === 'string' && isEmail(b.supportEmail) ? cleanEmail(b.supportEmail) : SITE.supportEmail,
+    announcement: typeof b.announcement === 'string' ? b.announcement.slice(0, 200) : SITE.announcement,
+    registrationOpen: typeof b.registrationOpen === 'boolean' ? b.registrationOpen : SITE.registrationOpen,
+    maintenanceMode: typeof b.maintenanceMode === 'boolean' ? b.maintenanceMode : SITE.maintenanceMode,
+  };
+  saveSite(next);
+  res.json({ site: SITE });
+});
+app.get('/api/admin/providers', requireAdmin, (req, res) => res.json({ providers: providerAdminList() }));
+app.put('/api/admin/providers', requireAdmin, (req, res) => {
+  const incoming = (req.body && req.body.providers) || {};
+  const next = JSON.parse(JSON.stringify(PROVIDER_CFG));
+  for (const def of providersLib.PROVIDER_DEFS) {
+    const inc = incoming[def.id];
+    if (!inc || typeof inc !== 'object') continue;
+    next[def.id] = next[def.id] || {};
+    for (const f of def.fields) {
+      if (!(f.key in inc)) continue;
+      const v = String(inc[f.key] == null ? '' : inc[f.key]).trim();
+      // An empty secret on save keeps the stored value (sibling pattern):
+      // the admin UI never receives the real secret to send it back.
+      if (f.secret && v === '') continue;
+      if (f.type === 'select' && !(f.options || []).includes(v)) continue;
+      next[def.id][f.key] = v.slice(0, 500);
+    }
+  }
+  saveProviderConfig(next);
+  res.json({ providers: providerAdminList() });
+});
+const PROVIDER_TESTERS = {
+  spapi: (cfg) => spapi.testConnection(cfg),
+  ads: (cfg) => adsApi.testConnection(cfg),
+  brightdata: (cfg) => providersLib.brightDataTest(cfg),
+};
+app.post('/api/admin/providers/:id/test', requireAdmin, async (req, res) => {
+  const tester = PROVIDER_TESTERS[req.params.id];
+  if (!tester) return res.status(404).json({ error: 'That data provider is not available.' });
+  let provider;
+  try { provider = requireProvider(req.params.id); } catch (e) { return res.status(e.status || 503).json({ error: e.message }); }
+  try {
+    res.json(await tester(provider.cfg));
+  } catch (e) {
+    res.status(502).json({ ok: false, error: e.message || 'Connection test failed.' });
+  }
+});
+
+/* ------------------------------ static / SPA ------------------------------- */
+const INDEX_PATH = path.join(__dirname, 'public', 'index.html');
+let indexTemplate = '';
+try { indexTemplate = fs.readFileSync(INDEX_PATH, 'utf8'); } catch (e) { indexTemplate = '<!doctype html><title>{{BRAND}}</title>'; }
+function renderIndex(req, res) {
+  const base = publicBase(req);
+  const html = indexTemplate
+    .split('{{BRAND}}').join(escHtml(SITE.brandName))
+    .split('{{BASE}}').join(base)
+    .split('{{SUPPORT_EMAIL}}').join(escHtml(SITE.supportEmail));
+  res.type('html').send(html);
+}
+app.get('/', renderIndex);
+app.use(express.static(path.join(__dirname, 'public'), { index: false, maxAge: '1h' }));
+app.get('*', (req, res, next) => {
+  if (req.path.startsWith('/api/')) return next();
+  renderIndex(req, res);
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`Lumza listening on :${PORT} (brand: ${SITE.brandName})`));
+}
+module.exports = app;
