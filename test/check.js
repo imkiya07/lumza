@@ -299,6 +299,44 @@ async function main() {
     check('site brand defaults to Lumza', site0.json.brandName === 'Lumza', site0.json.brandName);
     check('no providers configured at first', site0.json.providers.every((p) => !p.configured));
 
+    // ---- Phase 1: SEO layer + fee-reference endpoint + shell assets ----
+    check('home page carries JSON-LD (SoftwareApplication + Organization + FAQPage)',
+      home.includes('"@type":"SoftwareApplication"') && home.includes('"@type":"Organization"') && home.includes('"@type":"FAQPage"') && home.includes('Where does') && home.includes('backfills history'), home.slice(0, 200));
+    check('home page has canonical link + theme-color + sidebar shell',
+      home.includes('rel="canonical"') && home.includes('name="theme-color"') && home.includes('<aside id="sidebar"'));
+    const sitemap = await fetch(`http://127.0.0.1:${appPort}/sitemap.xml`).then((r) => r.text());
+    check('sitemap lists the new app routes + pricing',
+      ['/#/pricing', '/#/app/research', '/#/app/finder', '/#/app/calculator', '/#/app/deals'].every((u) => sitemap.includes(u)), sitemap);
+    const robots = await fetch(`http://127.0.0.1:${appPort}/robots.txt`).then((r) => r.text());
+    check('robots.txt allows all and points at the sitemap', robots.includes('Allow: /') && robots.includes('/sitemap.xml'), robots);
+    const ref = await call(null, 'GET', '/api/calc/reference');
+    check('calc reference returns referral rules + FBA bands, labelled estimate',
+      ref.status === 200 && ref.json.label === 'estimate' && Array.isArray(ref.json.referral.rules) && ref.json.referral.rules.length > 10 &&
+      ref.json.referral.default.pct === 15 && Array.isArray(ref.json.fba.smallStandardBands) && ref.json.fba.sizeTierLimits.smallStandard.longestIn === 15, ref.json);
+    const refRules = ref.json.referral.rules;
+    check('calc reference: Electronics 8%, Beauty low-price tier 8% at $8',
+      refRules.find((r) => r.category === 'Electronics').pct === 8 &&
+      refRules.find((r) => r.category === 'Beauty').lowPrice.pct === 8, refRules);
+    const appJs = await fetch(`http://127.0.0.1:${appPort}/app.js`).then((r) => r.text());
+    check('app shell: sidebar nav groups + theme toggle + new hash routes in app.js',
+      appJs.includes('SIDEBAR_GROUPS') && appJs.includes('WORKSPACE') && appJs.includes('SOURCING') && appJs.includes('MANAGEMENT') &&
+      appJs.includes('lumza-theme') && appJs.includes("parts[1] === 'finder'") && appJs.includes("parts[1] === 'deals'") && appJs.includes("parts[1] === 'calculator'") &&
+      appJs.includes('finderPage') && appJs.includes('dealsPage') && appJs.includes('calculatorPage') &&
+      appJs.includes('No price history yet') && appJs.includes('Frequently asked questions'), appJs.length);
+    // Client-side fee mirror: pull the two pure functions out of app.js
+    // and verify they agree with the server's hand-computed fee values.
+    const clientFees = new Function(
+      appJs.slice(appJs.indexOf('function referralFromReference'), appJs.indexOf('function profitResultHtml')) +
+      '; return { referralFromReference, fbaFeeFromReference };'
+    )();
+    check('client fee mirror: referral Home & Kitchen 15%, Electronics 8%, Beauty $8 → 8%',
+      clientFees.referralFromReference(ref.json, 'Home & Kitchen', 2999).pct === 15 &&
+      clientFees.referralFromReference(ref.json, 'Electronics', 2999).pct === 8 &&
+      clientFees.referralFromReference(ref.json, 'Beauty', 800).pct === 8 &&
+      clientFees.referralFromReference(ref.json, 'Zebra Supplies', 2999).pct === 15, ref.json);
+    check('client fee mirror: FBA 13.5×5.2×3.1 in, 1.8 lb → large-standard 542¢; small standard 0.5 lb → 333¢',
+      (() => { const a = clientFees.fbaFeeFromReference(ref.json, { lengthIn: 13.5, widthIn: 5.2, heightIn: 3.1, weightLb: 1.8 }); const b = clientFees.fbaFeeFromReference(ref.json, { lengthIn: 10, widthIn: 8, heightIn: 0.5, weightLb: 0.5 }); return a.feeCents === 542 && a.tier === 'large-standard' && b.feeCents === 333 && b.tier === 'small-standard'; })());
+
     const st = await call(null, 'GET', '/api/admin/status');
     check('admin setup required at first', st.json.setupRequired === true);
     const setup = await call('admin', 'POST', '/api/admin/setup', { email: 'admin@test.com', password: 'adminpass123' });
