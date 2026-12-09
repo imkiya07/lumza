@@ -1,0 +1,709 @@
+'use strict';
+/* Lumza SPA — hash-routed, no build step. All marketplace data comes
+ * from the server, which calls Amazon live; this file renders honest
+ * empty / not-available states and never fabricates numbers. The
+ * Opportunity Score is always labeled as an estimate (আনুমানিক স্কোর). */
+const view = document.getElementById('view');
+const $ = (s, r) => (r || document).querySelector(s);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (cents) => (cents == null ? '—' : `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const usd = (n) => (n == null ? '—' : `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const pct = (n) => (n == null ? '—' : `${n}%`);
+const num = (n) => (n == null ? '—' : Number(n).toLocaleString('en-US'));
+
+let SITE = { brandName: 'Lumza', supportEmail: '', announcement: '', providers: [] };
+let PLANS = {};
+let me = null;
+let adminMe = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...(opts || {}) });
+  let json = null;
+  try { json = await r.json(); } catch (e) { /* ignore */ }
+  if (!r.ok) {
+    const err = new Error((json && json.error) || `Request failed (HTTP ${r.status})`);
+    err.code = json && json.code;
+    err.data = json;
+    throw err;
+  }
+  return json;
+}
+function errBox(e) { return `<div class="err">${esc(e.message || e)}</div>`; }
+function providerConfigured(id) {
+  const p = (SITE.providers || []).find((x) => x.id === id);
+  return Boolean(p && p.configured);
+}
+function unavailableBox() {
+  return `<div class="notice">This feature is temporarily unavailable right now. Please try again later.</div>`;
+}
+
+function renderChrome() {
+  const b = esc(SITE.brandName);
+  $('#topbar').innerHTML = `<header class="site">
+    <a class="logo" href="#/">${b.replace(/(\w+)$/, '<span>$1</span>')}</a>
+    <nav class="main">
+      <a href="#/">Home</a><a href="#/pricing">Pricing</a>
+      ${me ? `<a href="#/app">Dashboard</a><a href="#/app/research">Research</a><a href="#/app/ppc">PPC</a><a href="#" id="logoutLink">Log out (${esc(me.email)})</a>`
+           : `<a href="#/login">Log in</a><a class="btn small" href="#/signup">Start free</a>`}
+    </nav></header>`;
+  const lo = $('#logoutLink');
+  if (lo) lo.addEventListener('click', async (e) => { e.preventDefault(); await api('/api/auth/logout', { method: 'POST' }); me = null; location.hash = '#/'; route(); });
+  $('#sitefoot').innerHTML = `<footer class="site"><div class="wrap">
+    <p><b>${b}</b> — Amazon product research &amp; PPC, powered by live data from the official Amazon SP-API and Ads API.</p>
+    <p><a href="#/privacy">Privacy Policy</a> · <a href="#/terms">Terms of Service</a> · <a href="#/refund">Refund &amp; Cancellation</a> · Support: <a href="mailto:${esc(SITE.supportEmail)}">${esc(SITE.supportEmail)}</a></p>
+  </div></footer>`;
+  const ann = $('#announce');
+  if (SITE.announcement) { ann.hidden = false; ann.textContent = SITE.announcement; } else { ann.hidden = true; }
+}
+
+/* --------------------------------- public --------------------------------- */
+function planCards() {
+  return `<div class="grid">${Object.entries(PLANS).map(([k, p]) => `<div class="card"><h3>${esc(p.name)}</h3>
+    <p class="price">${p.priceCents ? money(p.priceCents) + '<span class="small muted">/mo</span>' : 'Free'}</p>
+    <p>${num(p.liveCallsPerMonth)} live Amazon calls / month<br>Watchlist up to ${num(p.watchlistLimit)} ASINs</p>
+    <p style="margin-top:12px"><a class="btn small" href="#/signup">Get ${esc(p.name)}</a></p></div>`).join('')}</div>`;
+}
+function homePage() {
+  view.innerHTML = `<div class="wrap">
+    <div class="hero"><h1>Amazon research &amp; PPC,<br>from Amazon's own data.</h1>
+    <p>${esc(SITE.brandName)} connects to the official Amazon SP-API and Ads API: live catalog, pricing and sales-rank research, plus campaign analytics that surface wasted spend and winning search terms. No demo data — every number comes from a live Amazon response.</p>
+    <a class="btn" href="#/signup">Start researching free</a> <a class="btn ghost" href="#/pricing">See plans</a></div>
+    <div class="grid">
+      <div class="card"><h3>🔎 Product research</h3><p>Keyword and ASIN lookup in the live Amazon catalog with competitive pricing, offer counts and sales ranks.</p></div>
+      <div class="card"><h3>📊 Opportunity score</h3><p>A transparent, rule-based <b>estimate</b> (আনুমানিক স্কোর) from demand, competition and price room — factors always shown, never invented sales figures.</p></div>
+      <div class="card"><h3>🎯 PPC analytics</h3><p>Campaign and search-term reports with CTR, CPC, ACOS and ROAS computed from Amazon Ads reporting.</p></div>
+      <div class="card"><h3>💸 Wasted spend finder</h3><p>Search terms that spent past your threshold with zero orders — summed up so you can act on them.</p></div>
+      <div class="card"><h3>🏆 Winners list</h3><p>Search terms converting below your target ACOS, with exact-match keyword suggestions.</p></div>
+      <div class="card"><h3>⭐ Ratings enrichment</h3><p>Optional Bright Data enrichment adds the rating and review counts SP-API doesn't provide.</p></div>
+    </div>
+    <h2 style="margin-top:36px">Plans</h2>${planCards()}
+  </div>`;
+}
+function legalPage(kind) {
+  const b = esc(SITE.brandName);
+  const docs = {
+    privacy: ['Privacy Policy', `<p>${b} stores your account details and the ASINs you save to your watchlist. Amazon data is fetched live from Amazon's official APIs using the service operator's credentials and is shown only to you. We do not sell personal data. Contact ${esc(SITE.supportEmail)} for data requests.</p>`],
+    terms: ['Terms of Service', `<p>By using ${b} you agree to use Amazon data in line with Amazon's own policies. Research figures come from live API responses; the Opportunity Score is an estimate, not a guarantee of sales or profit. Accounts found abusing the service may be suspended.</p>`],
+    refund: ['Refund & Cancellation', `<p>Paid plans are activated manually. If a paid plan was activated in error or the service is unavailable for an extended period, contact ${esc(SITE.supportEmail)} within 14 days for a full refund. You may cancel at any time; access continues until the end of the paid period.</p>`],
+  };
+  const d = docs[kind] || docs.privacy;
+  view.innerHTML = `<div class="wrap"><h1>${d[0]}</h1><div class="card">${d[1]}</div></div>`;
+}
+function pricingPage() {
+  view.innerHTML = `<div class="wrap"><h1>Pricing</h1><p class="muted">Paid plans are activated manually after you request one from your dashboard — no card is charged on this site.</p>${planCards()}</div>`;
+}
+
+/* ---------------------------------- auth ---------------------------------- */
+function authForm(title, fields, submitLabel, footHtml) {
+  view.innerHTML = `<div class="wrap"><form class="form" id="af">
+    <h1 style="margin-top:0">${esc(title)}</h1><div id="aerr"></div>${fields}
+    <p style="margin-top:16px"><button class="btn" type="submit" style="width:100%">${esc(submitLabel)}</button></p>${footHtml || ''}
+  </form></div>`;
+  return $('#af');
+}
+function loginPage() {
+  const f = authForm('Log in',
+    `<label>Email</label><input name="email" type="email" required>
+     <label>Password</label><input name="password" type="password" required>`,
+    'Log in',
+    `<p class="small muted" style="margin-top:14px">New here? <a href="#/signup">Create an account</a> · <a href="#/forgot">Forgot password?</a></p>`);
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { const r = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: f.email.value, password: f.password.value }) }); me = r.user; location.hash = '#/app'; route(); }
+    catch (err) { $('#aerr').innerHTML = errBox(err); }
+  });
+}
+function signupPage() {
+  const f = authForm('Create your account',
+    `<label>Name</label><input name="name" type="text">
+     <label>Email</label><input name="email" type="email" required>
+     <label>Password (8+ characters)</label><input name="password" type="password" required>`,
+    'Create account',
+    `<p class="small muted" style="margin-top:14px">Already have an account? <a href="#/login">Log in</a></p>`);
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { const r = await api('/api/auth/signup', { method: 'POST', body: JSON.stringify({ name: f.name.value, email: f.email.value, password: f.password.value }) }); me = r.user; location.hash = '#/app'; route(); }
+    catch (err) { $('#aerr').innerHTML = errBox(err); }
+  });
+}
+function forgotPage(admin) {
+  const f = authForm('Forgot password',
+    `<label>Email</label><input name="email" type="email" required>`,
+    'Request reset link',
+    `<p class="small muted" style="margin-top:14px"><a href="#/${admin ? 'admin' : 'login'}">Back to log in</a></p>`);
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { const r = await api(`/api/${admin ? 'admin' : 'auth'}/forgot`, { method: 'POST', body: JSON.stringify({ email: f.email.value }) }); $('#aerr').innerHTML = `<div class="ok">${esc(r.message)}</div>`; }
+    catch (err) { $('#aerr').innerHTML = errBox(err); }
+  });
+}
+function resetPage(token, admin) {
+  const f = authForm('Set a new password',
+    `<label>New password (${admin ? '10' : '8'}+ characters)</label><input name="password" type="password" required>`,
+    'Update password');
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { await api(`/api/${admin ? 'admin' : 'auth'}/reset`, { method: 'POST', body: JSON.stringify({ token, password: f.password.value }) }); $('#aerr').innerHTML = `<div class="ok">Password updated. <a href="#/${admin ? 'admin' : 'login'}">Log in</a></div>`; }
+    catch (err) { $('#aerr').innerHTML = errBox(err); }
+  });
+}
+
+/* ------------------------------- dashboard -------------------------------- */
+function dashTabs(active) {
+  const t = (h, label) => `<a href="${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
+  return `<div class="tabs">${t('#/app', 'Overview')}${t('#/app/research', 'Research')}${t('#/app/ppc', 'PPC')}${t('#/app/watchlist', 'Watchlist')}${t('#/app/billing', 'Billing')}${t('#/app/settings', 'Settings')}</div>`;
+}
+function callsLine(calls) {
+  return calls ? `<span class="small muted">Live Amazon calls this month: <b>${calls.used}/${calls.cap}</b> (${esc(calls.planName)})</span>` : '';
+}
+async function overviewPage() {
+  view.innerHTML = `<div class="wrap"><h1>Overview</h1>${dashTabs('#/app')}<div id="ov"><p class="muted">Loading…</p></div></div>`;
+  try {
+    const o = await api('/api/overview');
+    const prov = (o.providers || []).map((p) => `<span class="badge ${p.configured ? 'up' : 'down'}">${esc(p.name)}: ${p.configured ? 'live' : 'unavailable'}</span>`).join(' ');
+    $('#ov').innerHTML = `<div class="cols">
+      <div class="card"><h3>Your plan</h3><p class="kpi">${esc(o.plan.name)}</p>
+        <p>Live Amazon calls this month: <b>${o.calls.used}/${o.calls.cap}</b></p>
+        <p style="margin-top:10px"><a class="btn small" href="#/app/billing">Manage plan</a></p></div>
+      <div class="card"><h3>Watchlist</h3><p class="kpi">${o.watchlist.count}<span class="small muted"> / ${o.watchlist.limit}</span></p>
+        <p>ASINs you are tracking for price and rank changes.</p>
+        <p style="margin-top:10px"><a class="btn small ghost" href="#/app/watchlist">Open watchlist</a></p></div>
+      <div class="card"><h3>Data sources</h3><p>${prov}</p>
+        <p class="small muted" style="margin-top:8px">Every figure in ${esc(SITE.brandName)} comes from a live Amazon response — nothing is pre-filled or estimated except the clearly labeled Opportunity Score.</p></div>
+    </div>`;
+  } catch (e) { $('#ov').innerHTML = errBox(e); }
+}
+
+/* ------------------------------- research --------------------------------- */
+function scoreHtml(opp) {
+  if (!opp || opp.score == null) return '<span class="muted small">Score unavailable — not enough live data.</span>';
+  const cls = opp.score >= 65 ? 'hi' : opp.score >= 40 ? 'mid' : 'lo';
+  const factors = (opp.factors || []).map((f) => `<li>${esc(f.label)}: <b>${f.score}/100</b>${f.detail ? ` — ${esc(f.detail)}` : ''}</li>`).join('');
+  return `<span class="score ${cls}">${opp.score}</span> <span class="est-note">আনুমানিক স্কোর (estimate)</span>
+    ${factors ? `<ul class="factors">${factors}</ul>` : ''}`;
+}
+function researchCard(it) {
+  return `<div class="card">
+    ${it.imageUrl ? `<img class="pimg" src="${esc(it.imageUrl)}" alt="">` : ''}
+    <h3><a href="#/app/asin/${encodeURIComponent(it.asin)}" style="color:var(--text)">${esc(it.title || it.asin)}</a></h3>
+    <p class="small">${esc(it.brand || '')} · ASIN ${esc(it.asin)}</p>
+    <p class="price">${money(it.priceCents)}${it.shippingCents ? ` <span class="small muted">+ ${money(it.shippingCents)} shipping</span>` : ''}</p>
+    <div class="stats">
+      <span>Best rank: <b>${it.bestRank != null ? '#' + num(it.bestRank) : '—'}</b>${it.bestRankTitle ? ` (${esc(it.bestRankTitle)})` : ''}</span>
+      <span>Offers: <b>${it.totalOffers != null ? num(it.totalOffers) : '—'}</b></span>
+    </div>
+    <div style="margin-top:10px">${scoreHtml(it.opportunity)}</div>
+    <p style="margin-top:10px"><a class="btn small" href="#/app/asin/${encodeURIComponent(it.asin)}">Details</a>
+    <button class="btn small ghost" data-save="${esc(it.asin)}">Watch</button></p></div>`;
+}
+function wireSaveButtons(box, itemsByAsin) {
+  box.querySelectorAll('[data-save]').forEach((btn) => btn.addEventListener('click', async () => {
+    const it = itemsByAsin[btn.getAttribute('data-save')];
+    if (!it) return;
+    btn.disabled = true;
+    try {
+      await api('/api/watchlist', { method: 'POST', body: JSON.stringify({ asin: it.asin, title: it.title, imageUrl: it.imageUrl, brand: it.brand, priceCents: it.priceCents, bestRank: it.bestRank }) });
+      btn.textContent = 'Watching ✓';
+    } catch (e) { btn.disabled = false; alert(e.message); }
+  }));
+}
+async function researchPage() {
+  view.innerHTML = `<div class="wrap"><h1>Amazon product research</h1>${dashTabs('#/app/research')}
+    ${providerConfigured('spapi') ? '' : unavailableBox()}
+    <form id="sf" class="card"><div class="filters">
+      <div class="f grow"><label>Keyword</label><input name="keyword" required placeholder="e.g. silicone kitchen utensils set"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Search live</button></div>
+    </div><p class="small muted">Live SP-API catalog search with batched competitive pricing. Counts as one live call.</p></form>
+    <form id="af2" class="card" style="margin-top:14px"><div class="filters">
+      <div class="f grow"><label>ASIN lookup</label><input name="asin" required placeholder="e.g. B08N5WRWNW" maxlength="10" style="text-transform:uppercase"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn ghost" type="submit">Look up ASIN</button></div>
+    </div></form>
+    <div id="res" style="margin-top:18px"></div></div>`;
+  $('#af2').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const asin = e.target.asin.value.trim().toUpperCase();
+    if (asin) location.hash = `#/app/asin/${encodeURIComponent(asin)}`;
+  });
+  $('#sf').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kw = e.target.keyword.value.trim();
+    const box = $('#res');
+    box.innerHTML = '<p class="muted">Searching Amazon live…</p>';
+    try {
+      const r = await api('/api/research/keyword', { method: 'POST', body: JSON.stringify({ keyword: kw }) });
+      const byAsin = {};
+      r.items.forEach((it) => { byAsin[it.asin] = it; });
+      box.innerHTML = `<p class="small muted">${num(r.total)} catalog matches for “${esc(kw)}” — showing ${r.items.length}. ${callsLine(r.calls)}</p>
+        ${r.items.length ? `<div class="grid">${r.items.map(researchCard).join('')}</div>` : '<p>No products found for that keyword.</p>'}`;
+      wireSaveButtons(box, byAsin);
+    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+}
+async function asinPage(asin) {
+  view.innerHTML = `<div class="wrap"><p><a href="#/app/research">← Back to research</a></p><h1>ASIN ${esc(asin)}</h1>${dashTabs('#/app/research')}<div id="pd"><p class="muted">Loading live data…</p></div></div>`;
+  try {
+    const r = await api(`/api/research/asin/${encodeURIComponent(asin)}`);
+    const p = r.product;
+    const offersRows = p.offers && p.offers.offers && p.offers.offers.length
+      ? p.offers.offers.slice(0, 10).map((o) => `<tr><td>${esc(o.sellerId || '—')}</td><td>${o.isBuyBoxWinner ? '🏆 Buy Box' : ''}${o.isFulfilledByAmazon ? ' · FBA' : ''}</td><td class="num">${money(o.listingPriceCents)}</td><td class="num">${money(o.shippingCents)}</td></tr>`).join('')
+      : '<tr><td colspan="4" class="muted">No individual offers returned.</td></tr>';
+    const dims = p.dimensions && p.dimensions.package
+      ? Object.entries(p.dimensions.package).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join(' · ')
+      : '—';
+    $('#pd').innerHTML = `<div class="cols">
+      <div class="card">${p.imageUrl ? `<img class="pimg" src="${esc(p.imageUrl)}" alt="">` : ''}
+        <h3>${esc(p.title || '')}</h3>
+        <p class="small">${esc(p.brand || '')}${p.modelNumber ? ` · Model ${esc(p.modelNumber)}` : ''}</p>
+        <p><a href="${esc(p.productUrl)}" target="_blank" rel="noopener">View on Amazon ↗</a></p>
+        <p style="margin-top:10px"><button class="btn small" id="saveBtn">Watch this ASIN</button></p>
+        <div id="enrichBox" style="margin-top:14px"></div></div>
+      <div class="card"><h3>Pricing (live)</h3>
+        <p class="price">${money(p.pricing ? p.pricing.priceCents : null)}${p.pricing && p.pricing.shippingCents ? ` <span class="small muted">+ ${money(p.pricing.shippingCents)} shipping</span>` : ''}</p>
+        <div class="stats">
+          <span>Total offers: <b>${p.pricing ? num(p.pricing.totalOffers) : (p.offers ? num(p.offers.totalOfferCount) : '—')}</b></span>
+          <span>Best rank: <b>${p.bestRank != null ? '#' + num(p.bestRank) : '—'}</b>${p.bestRankTitle ? ` (${esc(p.bestRankTitle)})` : ''}</span>
+        </div>
+        <p class="small muted" style="margin-top:8px">Package: ${esc(dims)}</p>
+        <h3 style="margin-top:16px">Opportunity score</h3>${scoreHtml(p.opportunity)}
+        <p class="small muted">Rule-based estimate from the live fields above — not a sales guarantee.</p></div>
+    </div>
+    <div class="card" style="margin-top:16px"><h3>Offers</h3>
+      <table class="tbl"><tr><th>Seller</th><th></th><th class="num">Price</th><th class="num">Shipping</th></tr>${offersRows}</table></div>`;
+    $('#saveBtn').addEventListener('click', async (e2) => {
+      e2.target.disabled = true;
+      try {
+        await api('/api/watchlist', { method: 'POST', body: JSON.stringify({ asin: p.asin, title: p.title, imageUrl: p.imageUrl, brand: p.brand, priceCents: p.pricing ? p.pricing.priceCents : null, bestRank: p.bestRank }) });
+        e2.target.textContent = 'Watching ✓';
+      } catch (err) { e2.target.disabled = false; alert(err.message); }
+    });
+    const eb = $('#enrichBox');
+    if (r.enrichment && r.enrichment.available) {
+      eb.innerHTML = `<button class="btn small ghost" id="enrichBtn">⭐ Load rating &amp; reviews (Bright Data)</button>
+        <p class="small muted">SP-API doesn't provide ratings — this optional enrichment fetches them live. Counts as one live call.</p><div id="enrichOut"></div>`;
+      $('#enrichBtn').addEventListener('click', async (e2) => {
+        e2.target.disabled = true;
+        $('#enrichOut').innerHTML = '<p class="muted small">Collecting… this can take a moment.</p>';
+        try {
+          const er = await api(`/api/research/asin/${encodeURIComponent(asin)}/enrich`, { method: 'POST', body: '{}' });
+          $('#enrichOut').innerHTML = `<p>⭐ <b>${er.enrichment.rating != null ? er.enrichment.rating : '—'}</b> · ${num(er.enrichment.reviewCount)} reviews <span class="small muted">(via Bright Data)</span></p>`;
+        } catch (err) { $('#enrichOut').innerHTML = errBox(err); e2.target.disabled = false; }
+      });
+    } else {
+      eb.innerHTML = `<p class="small muted">⭐ Rating &amp; review enrichment is not available right now.</p>`;
+    }
+  } catch (e) { $('#pd').innerHTML = e.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(e); }
+}
+
+/* ---------------------------------- PPC ----------------------------------- */
+async function ppcPage() {
+  view.innerHTML = `<div class="wrap"><h1>PPC — Amazon Ads</h1>${dashTabs('#/app/ppc')}
+    ${providerConfigured('ads') ? '' : unavailableBox()}
+    <div class="card"><h3>Campaigns</h3>
+      <div class="formrow">
+        <label>Profile<select id="profSel"></select></label>
+        <label>&nbsp;<button class="btn small" id="loadCamp">Load campaigns</button></label>
+      </div>
+      <div id="campBox"><p class="muted small">Load a profile's Sponsored Products campaigns.</p></div></div>
+    <div class="card" style="margin-top:16px"><h3>Performance report (Reporting v3)</h3>
+      <div class="formrow">
+        <label>Report<select id="repType"><option value="campaigns">Campaigns</option><option value="searchTerms">Search terms</option></select></label>
+        <label>Period<select id="repDays"><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="60">Last 60 days</option></select></label>
+        <label>Target ACOS %<input id="repAcos" type="number" value="30" min="1" max="200"></label>
+        <label>Wasted-spend threshold $<input id="repWaste" type="number" value="10" min="0" step="0.01"></label>
+        <label>&nbsp;<button class="btn small" id="runRep">Run report</button></label>
+      </div>
+      <p class="small muted">Amazon builds the report asynchronously — this can take a minute. Counts as one live call.</p>
+      <div id="repBox"></div></div>
+  </div>`;
+  const sel = $('#profSel');
+  try {
+    const r = await api('/api/ppc/profiles');
+    sel.innerHTML = r.profiles.map((p) => `<option value="${esc(p.profileId)}" ${String(p.profileId) === String(r.configuredProfileId) ? 'selected' : ''}>${esc(p.accountName || p.profileId)} (${esc(p.countryCode)})</option>`).join('');
+  } catch (e) { $('#campBox').innerHTML = e.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(e); }
+  $('#loadCamp').addEventListener('click', async () => {
+    const box = $('#campBox');
+    box.innerHTML = '<p class="muted small">Loading campaigns…</p>';
+    try {
+      const r = await api(`/api/ppc/campaigns?profileId=${encodeURIComponent(sel.value)}`);
+      if (!r.campaigns.length) { box.innerHTML = '<p class="small muted">No Sponsored Products campaigns found for this profile.</p>'; return; }
+      box.innerHTML = `<table class="tbl"><tr><th>Campaign</th><th>State</th><th class="num">Daily budget</th><th></th></tr>
+        ${r.campaigns.map((c) => `<tr><td>${esc(c.name)}<br><span class="small muted">${esc(c.id)}</span></td>
+          <td><span class="badge ${c.state === 'ENABLED' ? 'up' : 'down'}">${esc(c.state)}</span></td>
+          <td class="num">${c.budget != null ? usd(c.budget) : '—'}</td>
+          <td><button class="btn small ${c.state === 'ENABLED' ? 'danger' : ''}" data-toggle="${esc(c.id)}" data-state="${c.state === 'ENABLED' ? 'PAUSED' : 'ENABLED'}">${c.state === 'ENABLED' ? 'Pause' : 'Enable'}</button></td></tr>`).join('')}</table>`;
+      box.querySelectorAll('[data-toggle]').forEach((btn) => btn.addEventListener('click', async () => {
+        const next = btn.getAttribute('data-state');
+        const name = btn.closest('tr').querySelector('td').textContent;
+        if (!confirm(`${next === 'PAUSED' ? 'Pause' : 'Enable'} the campaign “${name}”? This changes your live Amazon Ads account.`)) return;
+        btn.disabled = true;
+        try {
+          await api('/api/ppc/campaigns/state', { method: 'POST', body: JSON.stringify({ profileId: sel.value, campaignId: btn.getAttribute('data-toggle'), state: next }) });
+          $('#loadCamp').click();
+        } catch (err) { alert(err.message); btn.disabled = false; }
+      }));
+    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+  $('#runRep').addEventListener('click', async () => {
+    const box = $('#repBox');
+    box.innerHTML = '<p class="muted small">Asking Amazon for the report… polling until it is ready.</p>';
+    try {
+      const r = await api('/api/ppc/report', {
+        method: 'POST',
+        body: JSON.stringify({
+          profileId: sel.value,
+          type: $('#repType').value,
+          days: Number($('#repDays').value),
+          targetAcosPct: Number($('#repAcos').value) || 30,
+          wasteThresholdCents: Math.round((Number($('#repWaste').value) || 0) * 100),
+        }),
+      });
+      const s = r.summary;
+      const kpis = `<div class="kpis">
+        <div class="kpi"><span>Impressions</span><b>${num(s.impressions)}</b></div>
+        <div class="kpi"><span>Clicks</span><b>${num(s.clicks)}</b></div>
+        <div class="kpi"><span>CTR</span><b>${pct(s.ctr)}</b></div>
+        <div class="kpi"><span>Spend</span><b>${usd(s.cost)}</b></div>
+        <div class="kpi"><span>Sales</span><b>${usd(s.sales)}</b></div>
+        <div class="kpi"><span>Orders</span><b>${num(s.orders)}</b></div>
+        <div class="kpi"><span>CPC</span><b>${usd(s.cpc)}</b></div>
+        <div class="kpi"><span>ACOS</span><b>${pct(s.acos)}</b></div>
+        <div class="kpi"><span>ROAS</span><b>${s.roas != null ? s.roas + '×' : '—'}</b></div></div>
+        <p class="small muted">${esc(r.startDate)} → ${esc(r.endDate)} · ${callsLine(r.calls)}</p>`;
+      let html = kpis;
+      if (r.type === 'campaigns') {
+        const sugg = {};
+        (r.suggestions || []).forEach((x) => { sugg[x.campaignId] = x; });
+        html += `<table class="tbl"><tr><th>Campaign</th><th class="num">Clicks</th><th class="num">Spend</th><th class="num">Sales</th><th class="num">ACOS</th><th>Bid suggestion (not applied)</th></tr>
+          ${r.rows.map((row) => `<tr><td>${esc(row.campaignName)}</td><td class="num">${num(row.clicks)}</td><td class="num">${usd(row.cost)}</td><td class="num">${usd(row.sales)}</td><td class="num">${pct(row.acos)}</td><td class="small">${esc((sugg[row.campaignId] || {}).text || '')}</td></tr>`).join('')}</table>`;
+      } else {
+        html += `<table class="tbl"><tr><th>Search term</th><th>Campaign</th><th class="num">Clicks</th><th class="num">Spend</th><th class="num">Orders</th><th class="num">ACOS</th></tr>
+          ${r.rows.slice(0, 100).map((row) => `<tr><td>${esc(row.searchTerm)}</td><td class="small">${esc(row.campaignName)}</td><td class="num">${num(row.clicks)}</td><td class="num">${usd(row.cost)}</td><td class="num">${num(row.orders)}</td><td class="num">${pct(row.acos)}</td></tr>`).join('')}</table>`;
+        if (r.wasted) {
+          html += `<div class="card waste" style="margin-top:16px"><h3>💸 Wasted spend — ${usd(r.wasted.totalWasted)}</h3>
+            <p class="small">${r.wasted.terms.length} search term(s) spent at least ${usd(r.wasted.threshold)} with <b>zero orders</b> in this period. Consider negatives or lower bids — suggestions only, nothing is changed automatically.</p>
+            ${r.wasted.terms.slice(0, 25).map((t) => `<p class="small">“${esc(t.searchTerm)}” — ${usd(t.cost)} spent, ${num(t.clicks)} clicks (${esc(t.campaignName)})</p>`).join('')}</div>`;
+        }
+        if (r.winners) {
+          html += `<div class="card win" style="margin-top:16px"><h3>🏆 Winners — below your ${r.targetAcosPct}% target ACOS</h3>
+            ${r.winners.length ? r.winners.slice(0, 25).map((w) => `<p class="small">${esc(w.suggestion)}</p>`).join('') : '<p class="small muted">No search terms met the winners rule (2+ orders and ACOS below target) in this period.</p>'}</div>`;
+        }
+      }
+      box.innerHTML = html;
+    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+}
+
+/* ------------------------------- watchlist -------------------------------- */
+function changeBadge(changeCents) {
+  if (changeCents == null) return '';
+  if (changeCents === 0) return '<span class="badge est">no change</span>';
+  return changeCents < 0
+    ? `<span class="badge up">▼ ${money(-changeCents)} since saved</span>`
+    : `<span class="badge down">▲ ${money(changeCents)} since saved</span>`;
+}
+async function watchlistPage() {
+  view.innerHTML = `<div class="wrap"><h1>Watchlist</h1>${dashTabs('#/app/watchlist')}<div id="wl"><p class="muted">Loading…</p></div></div>`;
+  try {
+    const r = await api('/api/watchlist');
+    $('#wl').innerHTML = `<p class="small muted">${r.count} / ${r.limit} ASINs</p>` + (r.items.length ? `<div class="grid">${r.items.map((w) => `<div class="card">
+      ${w.imageUrl ? `<img class="pimg" src="${esc(w.imageUrl)}" alt="">` : ''}
+      <h3><a href="#/app/asin/${encodeURIComponent(w.asin)}" style="color:var(--text)">${esc(w.title || w.asin)}</a></h3>
+      <p class="small">${esc(w.brand || '')} · ASIN ${esc(w.asin)}</p>
+      <p class="price">${money(w.priceLastCents)} ${changeBadge(w.priceChangeCents)}</p>
+      <div class="stats"><span>Best rank: <b>${w.rankLast != null ? '#' + num(w.rankLast) : '—'}</b></span>
+      <span>Saved at: <b>${money(w.priceSnapshotCents)}</b></span></div>
+      <p class="small muted">Last checked: ${esc(w.lastCheckedAt || '—')}</p>
+      <p style="margin-top:10px"><button class="btn small" data-refresh="${w.id}">Refresh price</button>
+      <button class="btn small ghost" data-del="${w.id}">Remove</button></p></div>`).join('')}</div>`
+      : '<p>No ASINs yet — run a research search and tap “Watch”.</p>');
+    $('#wl').querySelectorAll('[data-refresh]').forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try { await api(`/api/watchlist/${btn.getAttribute('data-refresh')}/refresh`, { method: 'POST', body: '{}' }); watchlistPage(); }
+      catch (e) { alert(e.message); btn.disabled = false; }
+    }));
+    $('#wl').querySelectorAll('[data-del]').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('Remove this ASIN from your watchlist?')) return;
+      try { await api(`/api/watchlist/${btn.getAttribute('data-del')}`, { method: 'DELETE' }); watchlistPage(); }
+      catch (e) { alert(e.message); }
+    }));
+  } catch (e) { $('#wl').innerHTML = errBox(e); }
+}
+
+/* --------------------------- billing & settings ---------------------------- */
+async function billingPage() {
+  view.innerHTML = `<div class="wrap"><h1>Billing</h1>${dashTabs('#/app/billing')}<div id="bl"><p class="muted">Loading…</p></div></div>`;
+  try {
+    const o = await api('/api/overview');
+    $('#bl').innerHTML = `<div class="card"><h3>Current plan: ${esc(o.plan.name)}</h3>
+      <p>Live Amazon calls this month: <b>${o.calls.used}/${o.calls.cap}</b> · Watchlist: <b>${o.watchlist.count}/${o.watchlist.limit}</b></p>
+      ${o.user.planRequested ? `<p class="small" style="margin-top:8px">You have a pending request for the <b>${esc(o.user.planRequested)}</b> plan — it will be activated once payment is arranged.</p>` : ''}
+      </div><h2 style="margin-top:24px">Upgrade</h2>
+      <div class="grid">${Object.entries(PLANS).filter(([k]) => k !== 'free').map(([k, p]) => `<div class="card"><h3>${esc(p.name)}</h3>
+        <p class="price">${money(p.priceCents)}<span class="small muted">/mo</span></p>
+        <p>${num(p.liveCallsPerMonth)} live calls / month · Watchlist ${num(p.watchlistLimit)}</p>
+        <p style="margin-top:10px"><button class="btn small" data-req="${k}">Request ${esc(p.name)}</button></p></div>`).join('')}</div>
+      <p class="small muted" style="margin-top:12px">Plan requests are activated manually — no card is charged on this site.</p>`;
+    $('#bl').querySelectorAll('[data-req]').forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try { await api('/api/billing/request-plan', { method: 'POST', body: JSON.stringify({ plan: btn.getAttribute('data-req') }) }); alert('Request sent — your plan will be activated once payment is arranged.'); billingPage(); }
+      catch (e) { alert(e.message); btn.disabled = false; }
+    }));
+  } catch (e) { $('#bl').innerHTML = errBox(e); }
+}
+function settingsPage() {
+  view.innerHTML = `<div class="wrap"><h1>Settings</h1>${dashTabs('#/app/settings')}
+    <form class="form" id="pw" style="margin:0"><h3 style="margin-top:0">Change password</h3><div id="perr"></div>
+      <label>Current password</label><input name="cur" type="password" required>
+      <label>New password (8+ characters)</label><input name="next" type="password" required>
+      <p style="margin-top:14px"><button class="btn" type="submit">Update password</button></p></form></div>`;
+  $('#pw').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try { await api('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ currentPassword: f.cur.value, newPassword: f.next.value }) }); $('#perr').innerHTML = '<div class="ok">Password updated.</div>'; f.reset(); }
+    catch (err) { $('#perr').innerHTML = errBox(err); }
+  });
+}
+
+/* ---------------------------------- admin ---------------------------------- */
+async function adminGate() {
+  let status;
+  try { status = await api('/api/admin/status'); } catch (e) { view.innerHTML = `<div class="wrap">${errBox(e)}</div>`; return; }
+  if (!status.setupRequired) {
+    try { const m = await api('/api/admin/me'); adminMe = m.email; location.hash = '#/admin/stats'; route(); return; } catch (e) { /* not logged in */ }
+  }
+  const isSetup = status.setupRequired;
+  const f = authForm(isSetup ? 'Create the admin account' : 'Admin login',
+    `${isSetup ? '' : ''}<label>Email</label><input name="email" type="email" required>
+     <label>Password${isSetup ? ' (10+ characters)' : ''}</label><input name="password" type="password" required>`,
+    isSetup ? 'Create admin' : 'Log in',
+    isSetup ? '' : `<p class="small muted" style="margin-top:14px"><a href="#/admin-forgot">Forgot password?</a></p>`);
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      if (isSetup) { await api('/api/admin/setup', { method: 'POST', body: JSON.stringify({ email: f.email.value, password: f.password.value }) }); adminMe = f.email.value; }
+      else { const r = await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ email: f.email.value, password: f.password.value }) }); adminMe = r.email; }
+      location.hash = '#/admin/stats'; route();
+    } catch (err) { $('#aerr').innerHTML = errBox(err); }
+  });
+}
+function adminTabs(active) {
+  const t = (h, label) => `<a href="#/admin/${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
+  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('site', 'Site')}${t('providers', 'Providers')}${t('settings', 'Settings')}</div>
+  <p class="small muted">Admin: ${esc(adminMe || '')} · <a href="#" id="adminOut">Log out</a></p>`;
+}
+function wireAdminOut() {
+  const el = $('#adminOut');
+  if (el) el.addEventListener('click', async (e) => { e.preventDefault(); await api('/api/admin/logout', { method: 'POST' }); adminMe = null; location.hash = '#/'; route(); });
+}
+async function adminStatsPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('stats')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const s = await api('/api/admin/stats');
+    $('#ac').innerHTML = `<div class="kpis">
+      <div class="kpi"><span>Customers</span><b>${num(s.users)}</b></div>
+      <div class="kpi"><span>Paid</span><b>${num(s.paidUsers)}</b></div>
+      <div class="kpi"><span>Live calls (month)</span><b>${num(s.liveCallsThisMonth)}</b></div>
+      <div class="kpi"><span>Watchlist items</span><b>${num(s.watchlistItems)}</b></div>
+      <div class="kpi"><span>Pending plan requests</span><b>${num(s.pendingPlanRequests)}</b></div></div>
+      <div class="card"><h3>Data providers</h3>${s.providers.map((p) => `<p>${esc(p.name)}: <b>${p.configured ? 'connected' : 'not connected'}</b></p>`).join('')}
+      <p style="margin-top:10px"><a class="btn small" href="#/admin/providers">Manage providers</a></p></div>`;
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
+async function adminCustomersPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('customers')}
+    <form id="cq" class="rowflex" style="margin-bottom:12px"><input name="q" placeholder="Search email or name…" style="flex:1"><button class="btn small" type="submit">Search</button></form>
+    <div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  const load = async (q) => {
+    try {
+      const r = await api(`/api/admin/customers${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+      $('#ac').innerHTML = r.customers.length ? `<table class="tbl"><tr><th>Customer</th><th>Plan</th><th>Status</th><th class="num">Calls/mo</th><th>Requested</th><th></th></tr>
+        ${r.customers.map((c) => `<tr><td>${esc(c.email)}<br><span class="small muted">${esc(c.name || '')}</span></td>
+          <td>${esc(c.plan)} (${esc(c.planStatus)})</td><td>${esc(c.status)}</td><td class="num">${num(c.callsThisMonth)}</td>
+          <td>${c.planRequested ? esc(c.planRequested) : '—'}</td>
+          <td><button class="btn small ghost" data-manage="${c.id}">Manage</button></td></tr>`).join('')}</table><div id="manageBox"></div>`
+        : '<p>No customers found.</p>';
+      $('#ac').querySelectorAll('[data-manage]').forEach((btn) => btn.addEventListener('click', () => manageCustomer(Number(btn.getAttribute('data-manage')))));
+    } catch (e) { $('#ac').innerHTML = errBox(e); }
+  };
+  $('#cq').addEventListener('submit', (e) => { e.preventDefault(); load(e.target.q.value.trim()); });
+  load('');
+}
+async function manageCustomer(id) {
+  const box = $('#manageBox');
+  try {
+    const r = await api(`/api/admin/customers/${id}`);
+    const c = r.customer;
+    box.innerHTML = `<div class="card" style="margin-top:14px"><h3>${esc(c.email)}</h3>
+      <div class="formrow">
+        <label>Plan<select id="mPlan">${Object.entries(PLANS).map(([k, p]) => `<option value="${k}" ${k === c.plan ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+        <label>Duration days (blank = none)<input id="mDays" type="number" min="0"></label>
+        <label>&nbsp;<button class="btn small" id="mApply">Apply plan</button></label>
+        <label>&nbsp;<button class="btn small ghost" id="mStatus">${c.status === 'suspended' ? 'Reactivate' : 'Suspend'}</button></label>
+      </div>
+      <label>Admin note</label><input id="mNote" value="${esc(c.adminNote || '')}">
+      <p style="margin-top:10px"><button class="btn small ghost" id="mNoteBtn">Save note</button>
+      <button class="btn small danger" id="mDel">Delete customer</button></p><div id="mOut"></div></div>`;
+    $('#mApply').addEventListener('click', async () => {
+      try { await api(`/api/admin/customers/${id}/plan`, { method: 'POST', body: JSON.stringify({ plan: $('#mPlan').value, durationDays: $('#mDays').value ? Number($('#mDays').value) : null }) }); $('#mOut').innerHTML = '<div class="ok">Plan updated.</div>'; }
+      catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+    $('#mStatus').addEventListener('click', async () => {
+      try { await api(`/api/admin/customers/${id}/status`, { method: 'POST', body: JSON.stringify({ status: c.status === 'suspended' ? 'active' : 'suspended' }) }); manageCustomer(id); }
+      catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+    $('#mNoteBtn').addEventListener('click', async () => {
+      try { await api(`/api/admin/customers/${id}/note`, { method: 'POST', body: JSON.stringify({ note: $('#mNote').value }) }); $('#mOut').innerHTML = '<div class="ok">Note saved.</div>'; }
+      catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+    $('#mDel').addEventListener('click', async () => {
+      if (!confirm(`Delete customer ${c.email}? This cannot be undone.`)) return;
+      try { await api(`/api/admin/customers/${id}`, { method: 'DELETE' }); box.innerHTML = '<div class="ok">Customer deleted.</div>'; }
+      catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+  } catch (e) { box.innerHTML = errBox(e); }
+}
+async function adminPlansPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('plans')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const r = await api('/api/admin/plans');
+    $('#ac').innerHTML = `<form id="pf">${Object.entries(r.plans).map(([k, p]) => `<div class="card" style="margin-bottom:12px"><h3>${esc(k)}</h3>
+      <div class="formrow">
+        <label>Name<input name="${k}_name" value="${esc(p.name)}"></label>
+        <label>Price (cents)<input name="${k}_priceCents" type="number" value="${p.priceCents}"></label>
+        <label>Live calls / month<input name="${k}_liveCallsPerMonth" type="number" value="${p.liveCallsPerMonth}"></label>
+        <label>Watchlist limit<input name="${k}_watchlistLimit" type="number" value="${p.watchlistLimit}"></label>
+      </div></div>`).join('')}
+      <button class="btn" type="submit">Save plans</button><div id="pOut"></div></form>`;
+    $('#pf').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      const plans = {};
+      for (const k of Object.keys(r.plans)) {
+        plans[k] = { name: f[`${k}_name`].value, priceCents: Number(f[`${k}_priceCents`].value), liveCallsPerMonth: Number(f[`${k}_liveCallsPerMonth`].value), watchlistLimit: Number(f[`${k}_watchlistLimit`].value) };
+      }
+      try { const out = await api('/api/admin/plans', { method: 'PUT', body: JSON.stringify({ plans }) }); PLANS = out.plans; $('#pOut').innerHTML = '<div class="ok">Plans saved.</div>'; }
+      catch (err) { $('#pOut').innerHTML = errBox(err); }
+    });
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
+async function adminSitePage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('site')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const r = await api('/api/admin/site');
+    const s = r.site;
+    $('#ac').innerHTML = `<form class="form" id="sf2" style="margin:0;max-width:560px"><h3 style="margin-top:0">Site settings</h3><div id="sOut"></div>
+      <label>Brand name</label><input name="brandName" value="${esc(s.brandName)}">
+      <label>Support email</label><input name="supportEmail" value="${esc(s.supportEmail)}">
+      <label>Announcement (blank = none)</label><input name="announcement" value="${esc(s.announcement)}">
+      <label class="checkline"><input type="checkbox" name="registrationOpen" ${s.registrationOpen ? 'checked' : ''} style="width:auto"> Registration open</label>
+      <label class="checkline"><input type="checkbox" name="maintenanceMode" ${s.maintenanceMode ? 'checked' : ''} style="width:auto"> Maintenance mode</label>
+      <p style="margin-top:14px"><button class="btn" type="submit">Save</button></p></form>`;
+    $('#sf2').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      try {
+        const out = await api('/api/admin/site', { method: 'PUT', body: JSON.stringify({ site: { brandName: f.brandName.value, supportEmail: f.supportEmail.value, announcement: f.announcement.value, registrationOpen: f.registrationOpen.checked, maintenanceMode: f.maintenanceMode.checked } }) });
+        SITE = { ...SITE, ...out.site };
+        renderChrome();
+        $('#sOut').innerHTML = '<div class="ok">Site settings saved.</div>';
+      } catch (err) { $('#sOut').innerHTML = errBox(err); }
+    });
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
+async function adminProvidersPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('providers')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const r = await api('/api/admin/providers');
+    $('#ac').innerHTML = r.providers.map((p) => `<div class="card" style="margin-bottom:14px"><h3>${esc(p.name)} — ${p.configured ? '<span class="badge up">connected</span>' : '<span class="badge down">not connected</span>'}</h3>
+      <form data-prov="${esc(p.id)}">
+      ${p.fields.map((f) => f.type === 'select'
+        ? `<label>${esc(f.label)}</label><select name="${esc(f.key)}">${f.options.map((o) => `<option value="${esc(o)}" ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
+        : `<label>${esc(f.label)}${f.set ? ` <span class="small muted">(saved${f.last4 ? `, …${esc(f.last4)}` : ''} — leave blank to keep)</span>` : ''}</label><input name="${esc(f.key)}" type="${f.type === 'password' ? 'password' : 'text'}" value="${f.type === 'password' ? '' : esc(f.value || '')}" autocomplete="off">`).join('')}
+      <p style="margin-top:12px"><button class="btn small" type="submit">Save</button>
+      <button class="btn small ghost" type="button" data-test="${esc(p.id)}">Test connection</button></p>
+      <div class="provOut"></div></form></div>`).join('');
+    $('#ac').querySelectorAll('form[data-prov]').forEach((form) => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const id = form.getAttribute('data-prov');
+        const payload = {};
+        new FormData(form).forEach((v, k) => { payload[k] = v; });
+        try {
+          await api('/api/admin/providers', { method: 'PUT', body: JSON.stringify({ providers: { [id]: payload } }) });
+          form.querySelector('.provOut').innerHTML = '<div class="ok">Saved.</div>';
+          const site = await api('/api/site'); SITE = site; renderChrome();
+        } catch (err) { form.querySelector('.provOut').innerHTML = errBox(err); }
+      });
+    });
+    $('#ac').querySelectorAll('[data-test]').forEach((btn) => btn.addEventListener('click', async () => {
+      const form = btn.closest('form');
+      const out = form.querySelector('.provOut');
+      out.innerHTML = '<p class="muted small">Testing…</p>';
+      try {
+        const r2 = await api(`/api/admin/providers/${btn.getAttribute('data-test')}/test`, { method: 'POST', body: '{}' });
+        out.innerHTML = `<div class="${r2.ok ? 'ok' : 'err'}">${esc(r2.message || r2.detail || (r2.ok ? 'Connected.' : 'Test failed.'))}</div>`;
+      } catch (err) { out.innerHTML = errBox(err); }
+    }));
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
+function adminSettingsPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('settings')}
+    <form class="form" id="apw" style="margin:0"><h3 style="margin-top:0">Change admin password</h3><div id="aerr2"></div>
+      <label>Current password</label><input name="cur" type="password" required>
+      <label>New password (10+ characters)</label><input name="next" type="password" required>
+      <p style="margin-top:14px"><button class="btn" type="submit">Update password</button></p></form></div>`;
+  wireAdminOut();
+  $('#apw').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try { await api('/api/admin/change-password', { method: 'POST', body: JSON.stringify({ currentPassword: f.cur.value, newPassword: f.next.value }) }); $('#aerr2').innerHTML = '<div class="ok">Password updated.</div>'; f.reset(); }
+    catch (err) { $('#aerr2').innerHTML = errBox(err); }
+  });
+}
+
+/* --------------------------------- router ---------------------------------- */
+function route() {
+  const hash = location.hash || '#/';
+  const parts = hash.replace(/^#\//, '').split('/');
+  renderChrome();
+  window.scrollTo(0, 0);
+  if (parts[0] === '' ) return homePage();
+  if (parts[0] === 'pricing') return pricingPage();
+  if (parts[0] === 'privacy') return legalPage('privacy');
+  if (parts[0] === 'terms') return legalPage('terms');
+  if (parts[0] === 'refund') return legalPage('refund');
+  if (parts[0] === 'login') return loginPage();
+  if (parts[0] === 'signup') return signupPage();
+  if (parts[0] === 'forgot') return forgotPage(false);
+  if (parts[0] === 'reset') return resetPage(parts[1] || '', false);
+  if (parts[0] === 'admin-forgot') return forgotPage(true);
+  if (parts[0] === 'admin-reset') return resetPage(parts[1] || '', true);
+  if (parts[0] === 'admin') {
+    if (!parts[1]) return adminGate();
+    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, site: adminSitePage, providers: adminProvidersPage, settings: adminSettingsPage };
+    return (pages[parts[1]] || adminStatsPage)();
+  }
+  if (parts[0] === 'app') {
+    if (!me) { location.hash = '#/login'; return; }
+    if (parts[1] === 'research') return researchPage();
+    if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
+    if (parts[1] === 'ppc') return ppcPage();
+    if (parts[1] === 'watchlist') return watchlistPage();
+    if (parts[1] === 'billing') return billingPage();
+    if (parts[1] === 'settings') return settingsPage();
+    return overviewPage();
+  }
+  return homePage();
+}
+window.addEventListener('hashchange', route);
+(async function boot() {
+  try { SITE = await api('/api/site'); } catch (e) { /* keep defaults */ }
+  try { PLANS = (await api('/api/plans')).plans || {}; } catch (e) { /* ignore */ }
+  try { me = (await api('/api/auth/me')).user; } catch (e) { me = null; }
+  route();
+})();
