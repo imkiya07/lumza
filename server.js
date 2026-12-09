@@ -29,6 +29,9 @@ const { db } = require('./lib/db');
 const providersLib = require('./lib/providers');
 const spapi = require('./lib/amazon-spapi');
 const adsApi = require('./lib/amazon-ads');
+const feesLib = require('./lib/fees');
+const historyLib = require('./lib/history');
+const productLib = require('./lib/product');
 
 const PORT = process.env.PORT || 3000;
 
@@ -458,7 +461,20 @@ app.post('/api/research/keyword', requireCustomer, async (req, res) => {
   }
 });
 
-/* ASIN lookup: full catalog record + competitive pricing + item offers. */
+/* Query-string money for the profit calculator: dollars in the URL
+ * (?cost=12.50&ship=2&prep=0.50&storage=0.20), cents inside the app. */
+const dollarsToCents = (v) => {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) : null;
+};
+
+/* ASIN lookup: full catalog record + competitive pricing + item offers,
+ * assembled into the unified product model (lib/product.js) with the
+ * SellerAmp-style analysis block and the Keepa-style history summary.
+ * Viewing the page also records a history snapshot from the SAME live
+ * responses — no extra Amazon calls. Optional ?cost=&ship=&prep=
+ * &storage= (dollars) make the server compute the profit block too. */
 app.get('/api/research/asin/:asin', requireCustomer, async (req, res) => {
   const asin = cleanAsin(req.params.asin);
   if (!asin) return res.status(400).json({ error: 'That does not look like a valid ASIN (10 letters/digits).' });
@@ -476,24 +492,106 @@ app.get('/api/research/asin/:asin', requireCustomer, async (req, res) => {
     try {
       offers = await spapi.itemOffers(provider.cfg, asin);
     } catch (e) { offers = null; }
-    const priceCents = pricing ? pricing.priceCents : null;
-    const totalOffers = pricing ? pricing.totalOffers : (offers ? offers.totalOfferCount : null);
-    const bestRank = item.bestRank != null ? item.bestRank : (pricing ? pricing.bestRank : null);
+    const mergedItem = {
+      ...item,
+      bestRank: item.bestRank != null ? item.bestRank : (pricing ? pricing.bestRank : null),
+    };
+    const product = productLib.buildProductModel(mergedItem, pricing, offers);
+    const mid = spapi.marketplaceIdOf(provider.cfg);
+    // History snapshot from the live values just fetched (throttled
+    // against identical repeats inside lib/history.js).
+    historyLib.recordSnapshot(db, asin, mid, historyLib.extractSnapshotValues(mergedItem, pricing, offers));
+    product.history = historyLib.historySummary(db, asin, mid);
+    product.tracked = historyLib.isTracked(db, req.user.id, asin, mid);
+    // SellerAmp-style profit, computed server-side when the request
+    // supplies the seller's own cost inputs (dollars in the query).
+    const costCents = dollarsToCents(req.query.cost);
+    if (costCents != null && product.currentPrice != null) {
+      product.analysis.profit = feesLib.calculateProfit({
+        priceCents: product.currentPrice,
+        costCents,
+        shippingCents: dollarsToCents(req.query.ship) || 0,
+        prepCents: dollarsToCents(req.query.prep) || 0,
+        storageCents: dollarsToCents(req.query.storage) || 0,
+        referralPct: product.analysis.referralPct,
+        referralMinCents: product.analysis.referralMinCents,
+        fbaFeeCents: product.analysis.fbaFeeCents || 0,
+      });
+      product.analysis.costInputs = {
+        costCents,
+        shippingCents: dollarsToCents(req.query.ship) || 0,
+        prepCents: dollarsToCents(req.query.prep) || 0,
+        storageCents: dollarsToCents(req.query.storage) || 0,
+      };
+    }
+    product.opportunity = providersLib.opportunityScore({
+      bestRank: product.bestRank, bestRankTitle: product.bestRankTitle,
+      reviewCount: null, totalOffers: product.totalOffers, priceCents: product.currentPrice,
+    });
     recordCall(req.user.id, 'spapi', asin);
     res.json({
-      product: {
-        ...item,
-        bestRank,
-        pricing,
-        offers,
-        opportunity: providersLib.opportunityScore({ bestRank, bestRankTitle: item.bestRankTitle, reviewCount: null, totalOffers, priceCents }),
-      },
+      product,
       enrichment: { available: providersLib.isConfigured(providersLib.providerDef('brightdata'), PROVIDER_CFG.brightdata || {}) },
       calls: callState(req.user),
     });
   } catch (e) {
     res.status(502).json({ error: e.message || 'Amazon request failed.' });
   }
+});
+
+/* ------------------------- tracking & history ------------------------------ */
+/*
+ * Keepa-style tracking: POST /api/tracked starts tracking an ASIN (and
+ * records a snapshot when the caller passes the live values it just
+ * saw); GET /api/tracked lists the customer's tracked ASINs with their
+ * latest snapshot; DELETE stops tracking (history is kept — it is
+ * marketplace fact, shared by everyone tracking the ASIN).
+ * GET /api/asin/:asin/history returns the snapshot series for charts.
+ * History begins at first capture — nothing is backfilled.
+ */
+function currentMarketplaceId() {
+  return spapi.marketplaceIdOf(PROVIDER_CFG.spapi || {});
+}
+app.post('/api/tracked', requireCustomer, (req, res) => {
+  const b = req.body || {};
+  const asin = cleanAsin(b.asin);
+  if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
+  const mid = currentMarketplaceId();
+  const { row, alreadyTracked } = historyLib.addTracked(db, req.user.id, asin, mid, { title: b.title, imageUrl: b.imageUrl });
+  const values = {
+    priceCents: centsOrNull(b.priceCents),
+    buyboxCents: centsOrNull(b.buyBoxCents != null ? b.buyBoxCents : b.buyboxCents),
+    lowestCents: centsOrNull(b.lowestCents),
+    totalOffers: intOrNull(b.totalOffers),
+    bestRank: intOrNull(b.bestRank),
+    bestRankTitle: b.bestRankTitle ? String(b.bestRankTitle).slice(0, 160) : null,
+  };
+  if (Object.values(values).some((v) => v != null)) {
+    historyLib.recordSnapshot(db, asin, mid, values);
+  }
+  res.status(alreadyTracked ? 200 : 201).json({ tracked: historyLib.trackedRowOut(db, row), alreadyTracked });
+});
+app.get('/api/tracked', requireCustomer, (req, res) => {
+  res.json({ items: historyLib.listTracked(db, req.user.id) });
+});
+app.delete('/api/tracked/:asin', requireCustomer, (req, res) => {
+  const asin = cleanAsin(req.params.asin);
+  if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
+  if (!historyLib.removeTracked(db, req.user.id, asin, currentMarketplaceId())) {
+    return res.status(404).json({ error: 'That ASIN is not in your tracked list.' });
+  }
+  res.json({ ok: true });
+});
+app.get('/api/asin/:asin/history', requireCustomer, (req, res) => {
+  const asin = cleanAsin(req.params.asin);
+  if (!asin) return res.status(400).json({ error: 'That does not look like a valid ASIN (10 letters/digits).' });
+  const mid = currentMarketplaceId();
+  res.json({
+    asin,
+    marketplaceId: mid,
+    points: historyLib.getSnapshots(db, asin, mid),
+    summary: historyLib.historySummary(db, asin, mid),
+  });
 });
 
 /* Optional Bright Data enrichment: rating + review count for one ASIN —
@@ -786,6 +884,7 @@ app.post('/api/admin/customers/:id/note', requireAdmin, (req, res) => {
 app.delete('/api/admin/customers/:id', requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   db.prepare('DELETE FROM watchlist WHERE owner_id=?').run(id);
+  db.prepare('DELETE FROM tracked_asins WHERE user_id=?').run(id);
   db.prepare('DELETE FROM search_calls WHERE owner_id=?').run(id);
   db.prepare("DELETE FROM sessions WHERE kind='customer' AND account_id=?").run(id);
   const info = db.prepare('DELETE FROM users WHERE id=?').run(id);

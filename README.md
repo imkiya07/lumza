@@ -67,6 +67,25 @@ real sales data.
   BEFORE Amazon is called; only successful actions count. Paid plans
   are requested in-app and activated manually by the admin — no fake
   checkout.
+- **Price & rank history (Keepa-style)** — viewing an ASIN's detail
+  page or tracking it records a snapshot (`asin_snapshots`) of the
+  live SP-API values just fetched (competitive price, Buy Box, lowest
+  offer, offer count, best rank) — no extra Amazon calls. Customers
+  track ASINs (`tracked_asins`) from the detail page or the Tracked
+  tab; `GET /api/asin/:asin/history` feeds the price/rank charts.
+  History starts at the first capture and is NEVER backfilled or
+  invented; identical repeats inside 10 minutes are throttled.
+- **Profit analysis (SellerAmp-style)** — `lib/fees.js` (pure,
+  unit-tested): referral % by category from Amazon's published
+  schedule (incl. low-price tiers and minimum fees), FBA fulfillment
+  fees by size tier from catalog dimensions/weight (published 2025
+  bands, dimensional weight included), and a BSR → estimated monthly
+  sales curve. The ASIN detail response carries the unified product
+  model (`lib/product.js`) with `fees{}` and `analysis{}` blocks;
+  `?cost=&ship=&prep=&storage=` (dollars) makes the server compute
+  net profit / margin / ROI / break-even / max-cost too. All fee and
+  sales figures are labeled **estimates** — they come from published
+  schedules and a model, not from Amazon's live response.
 
 ## Admin → Providers — credential fields the owner enters
 
