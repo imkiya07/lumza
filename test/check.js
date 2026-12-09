@@ -1,0 +1,509 @@
+'use strict';
+/*
+ * Lumza automated check suite.
+ *
+ * Boots the real server as a child process against a throwaway DATA_DIR
+ * and drives it over HTTP exactly like the frontend does. ALL Amazon
+ * services are STUBBED by one local HTTP server in this process (the app
+ * points at it via AMZ_TOKEN_URL / AMZ_SPAPI_BASE / AMZ_ADS_BASE /
+ * BRIGHTDATA_API_BASE) — no real external calls, no real keys. The stub
+ * VERIFIES the LWA token request shape, the SigV4 Authorization header
+ * and the Ads Bearer/ClientId/Scope headers, so an auth bug fails the
+ * suite.
+ *
+ * Hand-computed expectations:
+ *  - Catalog item 1 (B08TESTAS1): catalog ranks 1200 (display group) and
+ *    45 (classification) → bestRank 45 → demand 100. Pricing: landed
+ *    $29.99 → 2999¢, 8 offers → competition 65. Price $29.99 in the
+ *    $25–75 band → price room 100. Score = round((100+65+100)/3) = 88.
+ *  - Catalog item 2 (B09TESTAS2): rank 250000 → demand 20; 30 offers →
+ *    competition 28; $12.50 → price room 53. Score = round(101/3) = 34.
+ *  - Campaigns report rows: C1 (10000 impr, 200 clicks, $150 cost,
+ *    10 orders, $500 sales) + C2 (5000, 50, $40, 0, $0). Totals:
+ *    CTR 250/15000 = 1.67%, CPC 190/250 = $0.76, ACOS 190/500 = 38%,
+ *    ROAS 500/190 = 2.63. C1 ACOS 30% at target 30% → suggestion "hold";
+ *    C2 spend with no sales → suggestion "lower".
+ *  - Search-term rows: "silicone spatula" $25.00 / 0 orders → wasted;
+ *    "cheap gadgets" $9.99 / 0 orders → below the $10 threshold, NOT
+ *    wasted; "kitchen utensils set" $30 cost, 5 orders, $150 sales →
+ *    ACOS 20% < 30% target and 5 orders → the only winner.
+ *    Total wasted = $25.00.
+ *  - Plan caps: Free allows 10 live calls/month. Successful calls before
+ *    the cap test: keyword 1 + ASIN 1 + enrich 1 + reports 2 = 5 (the
+ *    not-connected 503 and the failed provider test must NOT count).
+ *    5 more keyword searches reach 10; the 11th is refused 402
+ *    CALL_LIMIT. Granting Starter (cap 100) unblocks search.
+ */
+const http = require('http');
+const zlib = require('zlib');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const SPAPI_CREDS = {
+  clientId: 'amzn1.application-oa2-client.test',
+  clientSecret: 'spapi-secret-1234',
+  refreshToken: 'Atzr|test-refresh',
+  awsAccessKeyId: 'AKIDEXAMPLE',
+  awsSecretAccessKey: 'aws-secret-5678',
+  sellerId: 'A1TESTSELLER',
+  marketplaceId: '',
+};
+const ADS_CREDS = {
+  clientId: 'amzn1.application-oa2-client.ads',
+  clientSecret: 'ads-secret-9999',
+  refreshToken: 'Atzr|ads-refresh',
+  profileId: '',
+};
+const BD_CREDS = { apiToken: 'bd-token-xyz', datasetId: 'gd_l7q7dkf244hwjntr0' };
+
+let lastTokenBody = null;
+let lastPutCampaigns = null;
+let reportPolls = {};
+
+/* ------------------------------- fixtures -------------------------------- */
+const CATALOG_ITEM_1 = {
+  asin: 'B08TESTAS1',
+  attributes: { item_name: [{ value: 'Silicone Kitchen Utensils Set', language_tag: 'en_US', marketplace_id: 'ATVPDKIKX0DER' }] },
+  summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Silicone Kitchen Utensils Set', brandName: 'CookPro', manufacturer: 'CookPro', modelNumber: 'CP-15' }],
+  images: [{ marketplaceId: 'ATVPDKIKX0DER', images: [{ variant: 'MAIN', link: 'https://m.media-amazon.com/images/I/test1.jpg', height: 500, width: 500 }] }],
+  salesRanks: [{
+    marketplaceId: 'ATVPDKIKX0DER',
+    displayGroupRanks: [{ websiteDisplayGroup: 'kitchen', title: 'Kitchen & Dining', rank: 1200 }],
+    classificationRanks: [{ classificationId: '123', title: 'Cooking Utensils', rank: 45 }],
+  }],
+  dimensions: [{ marketplaceId: 'ATVPDKIKX0DER', package: { height: { value: 3.1, unit: 'inches' }, length: { value: 13.5, unit: 'inches' }, weight: { value: 1.8, unit: 'pounds' }, width: { value: 5.2, unit: 'inches' } } }],
+};
+const CATALOG_ITEM_2 = {
+  asin: 'B09TESTAS2',
+  summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: 'Generic LED Strip Lights', brandName: 'BrightHome' }],
+  images: [{ marketplaceId: 'ATVPDKIKX0DER', images: [{ variant: 'MAIN', link: 'https://m.media-amazon.com/images/I/test2.jpg', height: 500, width: 500 }] }],
+  salesRanks: [{ marketplaceId: 'ATVPDKIKX0DER', displayGroupRanks: [{ websiteDisplayGroup: 'hi', title: 'Tools & Home Improvement', rank: 250000 }], classificationRanks: [] }],
+};
+const PRICING_FIXTURE = {
+  payload: [
+    {
+      ASIN: 'B08TESTAS1', status: 'Success',
+      Product: {
+        CompetitivePricing: {
+          CompetitivePrices: [{ CompetitivePriceId: '1', Price: { LandedPrice: { CurrencyCode: 'USD', Amount: 29.99 }, ListingPrice: { CurrencyCode: 'USD', Amount: 27.99 }, Shipping: { CurrencyCode: 'USD', Amount: 2.0 } }, condition: 'New', subcondition: 'New', belongsToRequester: true }],
+          NumberOfOfferListings: [{ condition: 'New', count: 8 }],
+        },
+        SalesRankings: [{ ProductCategoryId: 'kitchen', Rank: 50 }],
+      },
+    },
+    {
+      ASIN: 'B09TESTAS2', status: 'Success',
+      Product: {
+        CompetitivePricing: {
+          CompetitivePrices: [{ CompetitivePriceId: '1', Price: { LandedPrice: { CurrencyCode: 'USD', Amount: 12.5 }, ListingPrice: { CurrencyCode: 'USD', Amount: 12.5 }, Shipping: { CurrencyCode: 'USD', Amount: 0 } }, condition: 'New', subcondition: 'New', belongsToRequester: false }],
+          NumberOfOfferListings: [{ condition: 'New', count: 30 }],
+        },
+        SalesRankings: [{ ProductCategoryId: 'hi', Rank: 240000 }],
+      },
+    },
+  ],
+};
+const OFFERS_FIXTURE = {
+  payload: {
+    ASIN: 'B08TESTAS1',
+    Summary: {
+      TotalOfferCount: 8,
+      LowestPrices: [{ condition: 'new', fulfillmentChannel: 'Amazon', LandedPrice: { Amount: 29.99, CurrencyCode: 'USD' }, ListingPrice: { Amount: 27.99, CurrencyCode: 'USD' }, Shipping: { Amount: 2.0, CurrencyCode: 'USD' } }],
+      BuyBoxPrices: [{ condition: 'new', LandedPrice: { Amount: 29.99, CurrencyCode: 'USD' }, ListingPrice: { Amount: 27.99, CurrencyCode: 'USD' }, Shipping: { Amount: 2.0, CurrencyCode: 'USD' } }],
+    },
+    Offers: [{ SellerId: 'A1TESTSELLER', IsBuyBoxWinner: true, IsFulfilledByAmazon: true, SubCondition: { value: 'new' }, ListingPrice: { Amount: 27.99, CurrencyCode: 'USD' }, Shipping: { Amount: 2.0, CurrencyCode: 'USD' } }],
+  },
+};
+const CAMPAIGN_ROWS = [
+  { campaignId: 'C1', campaignName: 'Alpha', impressions: 10000, clicks: 200, cost: 150, purchases7d: 10, sales7d: 500 },
+  { campaignId: 'C2', campaignName: 'Beta', impressions: 5000, clicks: 50, cost: 40, purchases7d: 0, sales7d: 0 },
+];
+const TERM_ROWS = [
+  { campaignId: 'C1', campaignName: 'Alpha', adGroupId: 'AG1', adGroupName: 'Main', searchTerm: 'silicone spatula', impressions: 1000, clicks: 40, cost: 25.0, purchases7d: 0, sales7d: 0 },
+  { campaignId: 'C1', campaignName: 'Alpha', adGroupId: 'AG1', adGroupName: 'Main', searchTerm: 'kitchen utensils set', impressions: 2000, clicks: 60, cost: 30.0, purchases7d: 5, sales7d: 150 },
+  { campaignId: 'C1', campaignName: 'Alpha', adGroupId: 'AG1', adGroupName: 'Main', searchTerm: 'cheap gadgets', impressions: 300, clicks: 10, cost: 9.99, purchases7d: 0, sales7d: 0 },
+];
+
+/* --------------------------------- stub ----------------------------------- */
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+}
+function json(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(body);
+}
+const stub = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://stub');
+  const p = u.pathname;
+  try {
+    if (p === '/auth/o2/token' && req.method === 'POST') {
+      const body = await readBody(req);
+      lastTokenBody = Object.fromEntries(new URLSearchParams(body));
+      if (lastTokenBody.refresh_token === 'BAD-REFRESH') {
+        return json(res, 400, { error: 'invalid_grant', error_description: 'The refresh token is invalid.' });
+      }
+      if (lastTokenBody.grant_type !== 'refresh_token' || !lastTokenBody.client_id || !lastTokenBody.client_secret) {
+        return json(res, 400, { error: 'invalid_request' });
+      }
+      return json(res, 200, { access_token: 'stub-access-token', token_type: 'bearer', expires_in: 3600 });
+    }
+    // SP-API (SigV4 signed)
+    if (p.startsWith('/sellers/') || p.startsWith('/catalog/') || p.startsWith('/products/')) {
+      const auth = req.headers.authorization || '';
+      if (!auth.startsWith('AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/')) {
+        return json(res, 403, { errors: [{ code: 'InvalidSignature', message: 'bad signature' }] });
+      }
+      if (req.headers['x-amz-access-token'] !== 'stub-access-token') {
+        return json(res, 401, { errors: [{ code: 'Unauthorized', message: 'bad token' }] });
+      }
+      if (p === '/sellers/v1/marketplaceParticipations') {
+        return json(res, 200, { payload: [{ marketplace: { id: 'ATVPDKIKX0DER', name: 'Amazon.com', countryCode: 'US' }, participation: { isParticipating: true } }] });
+      }
+      if (p === '/catalog/2022-04-01/items' && req.method === 'GET' && u.searchParams.get('keywords')) {
+        return json(res, 200, { numberOfResults: 2, items: [CATALOG_ITEM_1, CATALOG_ITEM_2] });
+      }
+      if (p === '/catalog/2022-04-01/items/B08TESTAS1') return json(res, 200, CATALOG_ITEM_1);
+      if (p === '/products/pricing/v0/competitivePrice') {
+        const asins = (u.searchParams.get('Asins') || '').split(',');
+        return json(res, 200, { payload: PRICING_FIXTURE.payload.filter((e) => asins.includes(e.ASIN)) });
+      }
+      if (p === '/products/pricing/v0/items/B08TESTAS1/offers') return json(res, 200, OFFERS_FIXTURE);
+      return json(res, 404, { errors: [{ code: 'NotFound', message: p }] });
+    }
+    // Ads API
+    if (p === '/v2/profiles' || p.startsWith('/sp/') || p.startsWith('/reporting/')) {
+      if (req.headers.authorization !== 'Bearer stub-access-token') return json(res, 401, { message: 'bad bearer' });
+      if (!req.headers['amazon-advertising-api-clientid']) return json(res, 400, { message: 'missing client id' });
+      if (p === '/v2/profiles') {
+        return json(res, 200, [{ profileId: 1234567890, countryCode: 'US', currencyCode: 'USD', accountInfo: { name: 'Test Store', type: 'seller', marketplaceStringId: 'ATVPDKIKX0DER' } }]);
+      }
+      if (!req.headers['amazon-advertising-api-scope']) return json(res, 400, { message: 'missing scope' });
+      if (p === '/sp/campaigns/list' && req.method === 'POST') {
+        if (!(req.headers['content-type'] || '').includes('spCampaign.v3')) return json(res, 400, { message: 'bad media type' });
+        return json(res, 200, {
+          campaigns: [
+            { campaignId: 'C1', name: 'Alpha', state: 'ENABLED', targetingType: 'MANUAL', budget: { budget: 20, budgetType: 'DAILY' }, startDate: '2026-11-01' },
+            { campaignId: 'C2', name: 'Beta', state: 'PAUSED', targetingType: 'AUTO', budget: { budget: 10, budgetType: 'DAILY' } },
+          ],
+          totalResults: 2,
+        });
+      }
+      if (p === '/sp/campaigns' && req.method === 'PUT') {
+        lastPutCampaigns = JSON.parse(await readBody(req));
+        return json(res, 200, { campaigns: { success: [{ campaignId: lastPutCampaigns.campaigns[0].campaignId }], error: [] } });
+      }
+      if (p === '/reporting/reports' && req.method === 'POST') {
+        const body = JSON.parse(await readBody(req));
+        const type = body.configuration && body.configuration.reportTypeId;
+        const id = type === 'spSearchTerm' ? 'rep-terms' : 'rep-campaigns';
+        reportPolls[id] = 0;
+        return json(res, 200, { reportId: id, status: 'PENDING' });
+      }
+      const m = /^\/reporting\/reports\/(rep-[a-z]+)$/.exec(p);
+      if (m && req.method === 'GET') {
+        const id = m[1];
+        reportPolls[id] = (reportPolls[id] || 0) + 1;
+        if (reportPolls[id] < 2) return json(res, 200, { reportId: id, status: 'PROCESSING' });
+        return json(res, 200, { reportId: id, status: 'COMPLETED', url: `http://127.0.0.1:${stub.address().port}/download/${id}` });
+      }
+      return json(res, 404, { message: p });
+    }
+    if (p.startsWith('/download/')) {
+      const rows = p.endsWith('rep-terms') ? TERM_ROWS : CAMPAIGN_ROWS;
+      const gz = zlib.gzipSync(JSON.stringify(rows));
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      return res.end(gz);
+    }
+    // Bright Data
+    if (p === '/datasets/v3/trigger' && req.method === 'POST') {
+      if (req.headers.authorization !== `Bearer ${BD_CREDS.apiToken}`) return json(res, 401, { message: 'bad token' });
+      await readBody(req);
+      return json(res, 200, { snapshot_id: 'snap-1' });
+    }
+    if (p === '/datasets/v3/progress/snap-1') return json(res, 200, { snapshot_id: 'snap-1', status: 'ready', records: 1 });
+    if (p === '/datasets/v3/snapshot/snap-1') return json(res, 200, [{ asin: 'B08TESTAS1', rating: 4.5, reviews_count: 250 }]);
+    if (p === '/datasets/list') return json(res, 200, [{ id: 'gd1' }, { id: 'gd2' }, { id: 'gd3' }]);
+    return json(res, 404, { message: `stub: no route ${p}` });
+  } catch (e) {
+    return json(res, 500, { message: String(e && e.message || e) });
+  }
+});
+
+/* -------------------------------- harness --------------------------------- */
+let passed = 0, failed = 0;
+function check(name, cond, extra) {
+  if (cond) { passed++; console.log(`  ✓ ${name}`); }
+  else { failed++; console.log(`  ✗ ${name}${extra != null ? ` — ${JSON.stringify(extra)}` : ''}`); }
+}
+function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+
+let appPort;
+const cookies = { admin: '', customer: '' };
+async function call(who, method, p, body) {
+  const r = await fetch(`http://127.0.0.1:${appPort}${p}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(cookies[who] ? { Cookie: cookies[who] } : {}) },
+    body: body != null ? JSON.stringify(body) : undefined,
+  });
+  const setCookie = r.headers.get('set-cookie');
+  if (setCookie && who) cookies[who] = setCookie.split(';')[0];
+  let j = null;
+  try { j = await r.json(); } catch (e) { /* html */ }
+  return { status: r.status, json: j };
+}
+async function waitForApp(port, tries) {
+  for (let i = 0; i < tries; i++) {
+    try { const r = await fetch(`http://127.0.0.1:${port}/healthz`); if (r.ok) return true; } catch (e) { /* not up */ }
+    await new Promise((s) => setTimeout(s, 250));
+  }
+  return false;
+}
+
+async function main() {
+  await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+  const stubPort = stub.address().port;
+  const stubBase = `http://127.0.0.1:${stubPort}`;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumza-test-'));
+  appPort = 19000 + Math.floor(Math.random() * 2000);
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: {
+      ...process.env,
+      PORT: String(appPort),
+      DATA_DIR: dataDir,
+      AMZ_TOKEN_URL: `${stubBase}/auth/o2/token`,
+      AMZ_SPAPI_BASE: stubBase,
+      AMZ_ADS_BASE: stubBase,
+      BRIGHTDATA_API_BASE: stubBase,
+      ADS_REPORT_POLL_MS: '0',
+      BD_POLL_MS: '0',
+      EXPOSE_RESET_TOKEN: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let childLog = '';
+  child.stdout.on('data', (d) => { childLog += d; });
+  child.stderr.on('data', (d) => { childLog += d; });
+  try {
+    check('app boots and answers /healthz', await waitForApp(appPort, 40), childLog.slice(-400));
+
+    const home = await fetch(`http://127.0.0.1:${appPort}/`).then((r) => r.text());
+    check('home page renders the Lumza brand', home.includes('Lumza'));
+    const site0 = await call(null, 'GET', '/api/site');
+    check('site brand defaults to Lumza', site0.json.brandName === 'Lumza', site0.json.brandName);
+    check('no providers configured at first', site0.json.providers.every((p) => !p.configured));
+
+    const st = await call(null, 'GET', '/api/admin/status');
+    check('admin setup required at first', st.json.setupRequired === true);
+    const setup = await call('admin', 'POST', '/api/admin/setup', { email: 'admin@test.com', password: 'adminpass123' });
+    check('admin setup succeeds', setup.status === 201, setup);
+
+    const signup = await call('customer', 'POST', '/api/auth/signup', { name: 'Test User', email: 'user@test.com', password: 'userpass123' });
+    check('customer signup succeeds', signup.status === 201, signup);
+
+    // Not connected: generic public message, never mentions admin/keys.
+    const nc = await call('customer', 'POST', '/api/research/keyword', { keyword: 'spatula' });
+    check('research before providers → 503 NOT_CONNECTED', nc.status === 503 && nc.json.code === 'NOT_CONNECTED', nc);
+    check('not-connected message is generic (no admin/API-key mention)', !/admin|api key/i.test(nc.json.error || ''), nc.json.error);
+
+    // Bad refresh token → readable invalid_grant mapping via provider test.
+    await call('admin', 'PUT', '/api/admin/providers', { providers: { spapi: { ...SPAPI_CREDS, refreshToken: 'BAD-REFRESH' } } });
+    const badTest = await call('admin', 'POST', '/api/admin/providers/spapi/test', {});
+    check('provider test maps invalid_grant readably', badTest.json.ok === false && /Refresh token invalid or expired/.test(badTest.json.error || badTest.json.message || ''), badTest.json);
+    check('token request used refresh_token grant', lastTokenBody && lastTokenBody.grant_type === 'refresh_token' && lastTokenBody.refresh_token === 'BAD-REFRESH', lastTokenBody);
+
+    // Save good credentials for all three providers.
+    await call('admin', 'PUT', '/api/admin/providers', { providers: { spapi: SPAPI_CREDS, ads: ADS_CREDS, brightdata: BD_CREDS } });
+    const site1 = await call(null, 'GET', '/api/site');
+    check('all three providers configured after save', site1.json.providers.every((p) => p.configured), site1.json.providers);
+    const adminProviders = await call('admin', 'GET', '/api/admin/providers');
+    const spapiView = adminProviders.json.providers.find((p) => p.id === 'spapi');
+    const secretField = spapiView.fields.find((f) => f.key === 'clientSecret');
+    check('admin provider view masks secrets (set + last4 only)', secretField.set === true && secretField.last4 === '1234' && !JSON.stringify(adminProviders.json).includes(SPAPI_CREDS.clientSecret));
+    const goodTest = await call('admin', 'POST', '/api/admin/providers/spapi/test', {});
+    check('SP-API test passes against stub (SigV4 verified)', goodTest.json.ok === true && /Amazon\.com/.test(goodTest.json.message || ''), goodTest.json);
+    const adsTest = await call('admin', 'POST', '/api/admin/providers/ads/test', {});
+    check('Ads test passes and lists the profile', adsTest.json.ok === true && /Test Store/.test(adsTest.json.message || ''), adsTest.json);
+    const bdTest = await call('admin', 'POST', '/api/admin/providers/brightdata/test', {});
+    check('Bright Data test passes', bdTest.json.ok === true, bdTest.json);
+
+    // Keyword research with hand-computed scores.
+    const kw = await call('customer', 'POST', '/api/research/keyword', { keyword: 'kitchen utensils' });
+    check('keyword research succeeds', kw.status === 200 && kw.json.items.length === 2, kw.json && kw.json.error);
+    const [i1, i2] = kw.json.items || [];
+    check('item 1 mapped: price 2999¢, 8 offers, best rank 45', i1 && i1.priceCents === 2999 && i1.totalOffers === 8 && i1.bestRank === 45, i1);
+    check('item 1 opportunity score = 88 (estimate, factors shown)', i1 && i1.opportunity.score === 88 && i1.opportunity.estimate === true && i1.opportunity.factors.length === 3, i1 && i1.opportunity);
+    check('item 2 opportunity score = 34', i2 && i2.opportunity.score === 34, i2 && i2.opportunity);
+
+    // ASIN lookup.
+    const asin = await call('customer', 'GET', '/api/research/asin/B08TESTAS1');
+    check('ASIN lookup succeeds with pricing + offers', asin.status === 200 && asin.json.product.pricing.priceCents === 2999 && asin.json.product.offers.totalOfferCount === 8, asin.json && asin.json.error);
+    check('ASIN opportunity score = 88 before enrichment', asin.json.product.opportunity.score === 88, asin.json.product.opportunity);
+    check('enrichment reported available', asin.json.enrichment.available === true);
+
+    // Bright Data enrichment.
+    const enr = await call('customer', 'POST', '/api/research/asin/B08TESTAS1/enrich', {});
+    check('enrichment returns rating 4.5 / 250 reviews', enr.status === 200 && enr.json.enrichment.rating === 4.5 && enr.json.enrichment.reviewCount === 250, enr.json);
+
+    // PPC: profiles, campaigns, state toggle.
+    const profs = await call('customer', 'GET', '/api/ppc/profiles');
+    check('PPC profiles list', profs.status === 200 && profs.json.profiles.length === 1 && profs.json.profiles[0].accountName === 'Test Store', profs.json);
+    const camps = await call('customer', 'GET', '/api/ppc/campaigns');
+    check('PPC campaigns list (2, budgets mapped)', camps.status === 200 && camps.json.campaigns.length === 2 && camps.json.campaigns[0].budget === 20, camps.json);
+    const toggle = await call('customer', 'POST', '/api/ppc/campaigns/state', { campaignId: 'C1', state: 'PAUSED' });
+    check('campaign pause succeeds', toggle.status === 200 && toggle.json.state === 'PAUSED', toggle.json);
+    check('stub received the exact state update', lastPutCampaigns && lastPutCampaigns.campaigns[0].campaignId === 'C1' && lastPutCampaigns.campaigns[0].state === 'PAUSED', lastPutCampaigns);
+    const badToggle = await call('customer', 'POST', '/api/ppc/campaigns/state', { campaignId: 'C1', state: 'ARCHIVED' });
+    check('invalid campaign state rejected', badToggle.status === 400, badToggle.status);
+
+    // PPC reports with hand-computed math.
+    const repC = await call('customer', 'POST', '/api/ppc/report', { type: 'campaigns', days: 30, targetAcosPct: 30 });
+    check('campaign report succeeds', repC.status === 200, repC.json && repC.json.error);
+    const s = repC.json.summary || {};
+    check('report totals: CTR 1.67, CPC 0.76, ACOS 38, ROAS 2.63', s.ctr === 1.67 && s.cpc === 0.76 && s.acos === 38 && s.roas === 2.63, s);
+    const sugg = Object.fromEntries((repC.json.suggestions || []).map((x) => [x.campaignId, x.action]));
+    check('bid suggestions: C1 hold, C2 lower', sugg.C1 === 'hold' && sugg.C2 === 'lower', sugg);
+
+    const repT = await call('customer', 'POST', '/api/ppc/report', { type: 'searchTerms', days: 30, targetAcosPct: 30, wasteThresholdCents: 1000 });
+    check('search-term report succeeds', repT.status === 200, repT.json && repT.json.error);
+    check('wasted spend = $25 across exactly 1 term', repT.json.wasted && repT.json.wasted.totalWasted === 25 && repT.json.wasted.terms.length === 1 && repT.json.wasted.terms[0].searchTerm === 'silicone spatula', repT.json.wasted);
+    check('winners = exactly the converting term', repT.json.winners && repT.json.winners.length === 1 && repT.json.winners[0].searchTerm === 'kitchen utensils set', repT.json.winners);
+
+    // Watchlist.
+    const save = await call('customer', 'POST', '/api/watchlist', { asin: 'B08TESTAS1', title: 'Silicone Kitchen Utensils Set', brand: 'CookPro', priceCents: 2999, bestRank: 45 });
+    check('watchlist save', save.status === 201 && save.json.item.priceSnapshotCents === 2999, save.json);
+    const refresh = await call('customer', 'POST', `/api/watchlist/${save.json.item.id}/refresh`, {});
+    check('watchlist refresh re-prices from Pricing API', refresh.status === 200 && refresh.json.item.priceLastCents === 2999 && refresh.json.item.lastCheckedAt != null, refresh.json);
+
+    // Plan cap: 5 successful calls so far (keyword, asin, enrich, 2 reports).
+    let lastKw = null;
+    for (let i = 0; i < 5; i++) lastKw = await call('customer', 'POST', '/api/research/keyword', { keyword: 'cap probe' });
+    check('10th live call still allowed', lastKw.status === 200, lastKw.status);
+    const blocked = await call('customer', 'POST', '/api/research/keyword', { keyword: 'cap probe' });
+    check('11th live call refused with 402 CALL_LIMIT', blocked.status === 402 && blocked.json.code === 'CALL_LIMIT', blocked.json);
+    const custList = await call('admin', 'GET', '/api/admin/customers');
+    const custId = custList.json.customers[0].id;
+    await call('admin', 'POST', `/api/admin/customers/${custId}/plan`, { plan: 'starter' });
+    const after = await call('customer', 'POST', '/api/research/keyword', { keyword: 'cap probe' });
+    check('granting Starter unblocks live calls', after.status === 200, after.status);
+
+    // ---- Keepa-style tracking & history + SellerAmp-style analysis ----
+    // The first ASIN lookup above already recorded a snapshot (2999¢,
+    // rank 45) from its live responses. Tracking with identical values
+    // is throttled; tracking with a changed price records a new point.
+    const trk = await call('customer', 'POST', '/api/tracked', { asin: 'B08TESTAS1', title: 'Silicone Kitchen Utensils Set', imageUrl: 'https://m.media-amazon.com/images/I/test1.jpg', priceCents: 2999, buyBoxCents: 2999, lowestCents: 2999, totalOffers: 8, bestRank: 45, bestRankTitle: 'Cooking Utensils' });
+    check('track ASIN succeeds', trk.status === 201 && trk.json.tracked.asin === 'B08TESTAS1', trk.json);
+    const trkAgain = await call('customer', 'POST', '/api/tracked', { asin: 'B08TESTAS1', priceCents: 2799, buyBoxCents: 2799, lowestCents: 2799, totalOffers: 9, bestRank: 50, bestRankTitle: 'Cooking Utensils' });
+    check('re-track reports alreadyTracked', trkAgain.status === 200 && trkAgain.json.alreadyTracked === true, trkAgain.json);
+    const hist = await call('customer', 'GET', '/api/asin/B08TESTAS1/history');
+    check('history has 2 points, oldest first (2999 then 2799)', hist.status === 200 && hist.json.points.length === 2 && hist.json.points[0].priceCents === 2999 && hist.json.points[1].priceCents === 2799, hist.json);
+    check('history summary counts points with first/last', hist.json.summary.points === 2 && hist.json.summary.firstCapturedAt != null && hist.json.summary.lastCapturedAt != null, hist.json.summary);
+    const trackedList = await call('customer', 'GET', '/api/tracked');
+    check('tracked list shows latest snapshot (2799, rank 50)', trackedList.status === 200 && trackedList.json.items.length === 1 && trackedList.json.items[0].latest.priceCents === 2799 && trackedList.json.items[0].latest.bestRank === 50 && trackedList.json.items[0].historyPoints === 2, trackedList.json);
+    const badTrk = await call('customer', 'POST', '/api/tracked', { asin: 'nope' });
+    check('tracking an invalid ASIN is rejected', badTrk.status === 400, badTrk.status);
+
+    // ASIN detail: unified model + analysis + server-side profit.
+    // Hand-computed: price 2999¢; package 13.5×5.2×3.1 in, 1.8 lb →
+    // large standard, billable 1.8 lb → FBA $5.42. Category "Cooking
+    // Utensils" → Home & Kitchen referral 15% → fee 450¢. Costs
+    // $10 + $2 + $0.50 → net 2999 − (450+542) − 1250 = 757¢, margin
+    // 25.24%, ROI 757/1250 = 60.56%, break-even 1792/0.85 = 2108¢,
+    // max cost @20% = 2999×0.65 − 792 = 1157¢.
+    const det = await call('customer', 'GET', '/api/research/asin/B08TESTAS1?cost=10&ship=2&prep=0.50');
+    const dp = det.json.product || {};
+    check('detail uses the unified model (current/buybox/lowest/offerCount)', dp.currentPrice === 2999 && dp.buyBoxPrice === 2999 && dp.lowestPrice === 2999 && dp.offerCount === 8, dp);
+    check('detail categoryRanks + structured dimensions + weightGrams', Array.isArray(dp.categoryRanks) && dp.categoryRanks.length === 2 && dp.dimensions && dp.dimensions.lengthIn === 13.5 && dp.weightGrams === 816, dp.dimensions);
+    check('analysis: referral 15% Home & Kitchen, fee 450¢', dp.analysis && dp.analysis.referralPct === 15 && dp.analysis.referralFeeCents === 450 && /Home/.test(dp.analysis.referralCategory || ''), dp.analysis);
+    check('analysis: FBA fee 542¢ large-standard from package dims', dp.analysis && dp.analysis.fbaFeeCents === 542 && dp.analysis.fbaTier === 'large-standard', dp.analysis);
+    check('analysis: monthly sales is a labelled estimate', dp.analysis && dp.analysis.estimatedMonthlySales.label === 'estimate' && dp.analysis.estimatedMonthlySales.estimate > 0, dp.analysis && dp.analysis.estimatedMonthlySales);
+    check('analysis: server profit math (net 757, margin 25.24, ROI 60.56)', dp.analysis && dp.analysis.profit && dp.analysis.profit.netProfit === 757 && dp.analysis.profit.marginPct === 25.24 && dp.analysis.profit.roiPct === 60.56 && dp.analysis.profit.breakEvenPriceCents === 2108 && dp.analysis.profit.maxCostForTargetMargin === 1157, dp.analysis && dp.analysis.profit);
+    check('detail carries history summary + tracked flag', dp.history && dp.history.points >= 2 && dp.tracked === true, dp.history);
+    const detNoCost = await call('customer', 'GET', '/api/research/asin/B08TESTAS1');
+    check('detail without cost params leaves profit null', detNoCost.json.product.analysis.profit === null, detNoCost.json.product.analysis);
+
+    const untrk = await call('customer', 'DELETE', '/api/tracked/B08TESTAS1');
+    check('untrack succeeds', untrk.status === 200 && untrk.json.ok === true, untrk.json);
+    const trackedEmpty = await call('customer', 'GET', '/api/tracked');
+    check('tracked list empty after untrack', trackedEmpty.json.items.length === 0, trackedEmpty.json);
+    const histKept = await call('customer', 'GET', '/api/asin/B08TESTAS1/history');
+    check('history survives untracking', histKept.json.summary.points >= 2, histKept.json.summary);
+    const untrk404 = await call('customer', 'DELETE', '/api/tracked/B08TESTAS1');
+    check('untracking twice → 404', untrk404.status === 404, untrk404.status);
+
+    // Password reset round-trip (token exposed only because the test env sets EXPOSE_RESET_TOKEN=1).
+    const forgot = await call(null, 'POST', '/api/auth/forgot', { email: 'user@test.com' });
+    check('forgot returns a dev reset token in test env', Boolean(forgot.json.devResetToken));
+    const reset = await call(null, 'POST', '/api/auth/reset', { token: forgot.json.devResetToken, password: 'newpassword456' });
+    check('reset consumes the token', reset.status === 200 && reset.json.ok === true, reset.json);
+    cookies.customer = '';
+    const relogin = await call('customer', 'POST', '/api/auth/login', { email: 'user@test.com', password: 'newpassword456' });
+    check('login works with the new password', relogin.status === 200, relogin.status);
+
+    // Pure-function edge cases (honesty rules).
+    const providers = require('../lib/providers');
+    check('opportunity score with no data is null, never invented', providers.opportunityScore({}).score === null);
+    check('wasted-spend rule: orders > 0 never counts as waste', providers.wastedSpend([{ searchTerm: 'x', cost: 50, orders: 1, clicks: 5, impressions: 10, sales: 60 }], 10).terms.length === 0);
+
+    // ---- fees engine (pure, hand-computed) ----
+    const fees = require('../lib/fees');
+    check('referral categories: Electronics 8%, Clothing 17%, Home & Kitchen 15%', fees.referralPctForCategory('Electronics') === 8 && fees.referralPctForCategory('Clothing') === 17 && fees.referralPctForCategory('Home & Kitchen') === 15);
+    check('referral default is 15% and flagged unmatched', fees.referralForCategory('Zebra Supplies').pct === 15 && fees.referralForCategory('Zebra Supplies').matched === false);
+    check('referral low-price tier: Beauty at $8.00 → 8%, at $20 → 15%', fees.referralPctForCategory('Beauty', 800) === 8 && fees.referralPctForCategory('Beauty', 2000) === 15);
+    check('referral fee honors the $0.30 minimum', fees.referralFeeCents(100, 15, 30) === 30 && fees.referralFeeCents(2999, 15, 30) === 450);
+    check('size tier: small standard classification', fees.classifySizeTier({ lengthIn: 10, widthIn: 8, heightIn: 0.5, weightLb: 0.5 }).tier === 'small-standard');
+    check('FBA small-standard 0.5 lb fee = 333¢', fees.fbaFeeForDimensions({ lengthIn: 10, widthIn: 8, heightIn: 0.5, weightLb: 0.5 }).feeCents === 333);
+    check('FBA large-standard 20 lb fee = 1702¢ (band + per-half-lb)', fees.fbaFeeForDimensions({ lengthIn: 18, widthIn: 14, heightIn: 8, weightLb: 20 }).feeCents === 1702);
+    check('FBA fee is null with a reason when dimensions are missing', fees.fbaFeeForDimensions(null).feeCents === null && /not provided/.test(fees.fbaFeeForDimensions({}).reason));
+    check('profit with no price returns nulls, never NaN', (() => { const p = fees.calculateProfit({ costCents: 100 }); return p.netProfit === null && p.marginPct === null; })());
+    check('profit hand-check: net 757 / margin 25.24 / ROI 60.56 / BE 2108 / maxCost 1157', (() => { const p = fees.calculateProfit({ priceCents: 2999, costCents: 1000, shippingCents: 200, prepCents: 50, referralPct: 15, fbaFeeCents: 542 }); return p.netProfit === 757 && p.marginPct === 25.24 && p.roiPct === 60.56 && p.breakEvenPriceCents === 2108 && p.maxCostForTargetMargin === 1157; })());
+    check('sales estimate hits the rank-1000 anchor (800) and is labelled', fees.estimateMonthlySales({ rank: 1000, category: 'Home & Kitchen' }).estimate === 800 && fees.estimateMonthlySales({ rank: 1000 }).label === 'estimate');
+    check('sales estimate with no rank is null, still labelled estimate', fees.estimateMonthlySales({}).estimate === null && fees.estimateMonthlySales({}).label === 'estimate');
+
+    // ---- sanitization in the catalog normalizer ----
+    const spapiLib = require('../lib/amazon-spapi');
+    const dirty = spapiLib.normalizeCatalogItem({
+      asin: 'B0DIRTY123',
+      summaries: [{ marketplaceId: 'ATVPDKIKX0DER', itemName: '  Weird  Title   X ', brandName: 'Brand' }],
+      salesRanks: [{ marketplaceId: 'ATVPDKIKX0DER', displayGroupRanks: [{ title: 'Home & Kitchen', rank: 'abc' }], classificationRanks: [{ title: 'Cooking Utensils', rank: 12.7 }] }],
+      dimensions: [{ marketplaceId: 'ATVPDKIKX0DER', package: { length: { value: 30, unit: 'centimeters' }, width: { value: 10, unit: 'centimeters' }, height: { value: 5, unit: 'centimeters' }, weight: { value: 500, unit: 'grams' } } }],
+    }, 'ATVPDKIKX0DER');
+    check('sanitization: control chars stripped, whitespace collapsed', dirty.title === 'Weird Title X' && dirty.brand === 'Brand', dirty);
+    check('sanitization: non-numeric rank dropped (never NaN), fractional rank rounded', dirty.ranks.length === 1 && dirty.bestRank === 13 && !JSON.stringify(dirty).includes('NaN'), dirty.ranks);
+    check('dimensions parsed: cm → inches, grams → weightGrams', dirty.packageDims.lengthIn === 11.81 && dirty.weightGrams === 500, dirty.packageDims);
+    check('cleanStr caps length and returns null for blanks', spapiLib.cleanStr('x'.repeat(600), 300).length === 300 && spapiLib.cleanStr('   ') === null);
+
+    // ---- history store/load against a throwaway DB ----
+    const Database = require('libsql');
+    const histLib = require('../lib/history');
+    const rawHist = new Database(path.join(dataDir, 'hist-test.db'));
+    const stripMeta = (r) => { if (r && typeof r === 'object' && '_metadata' in r) delete r._metadata; return r; };
+    const histDb = {
+      exec: (sql) => rawHist.exec(sql),
+      prepare: (sql) => { const s = rawHist.prepare(sql); return { run: (...a) => s.run(...a), get: (...a) => stripMeta(s.get(...a)), all: (...a) => s.all(...a).map(stripMeta) }; },
+    };
+    histDb.exec(histLib.TRACKING_SCHEMA);
+    check('snapshot store: first insert lands, identical repeat within throttle is skipped',
+      histLib.recordSnapshot(histDb, 'B0TEST0001', 'ATVPDKIKX0DER', { priceCents: 1000, bestRank: 10 }) === true &&
+      histLib.recordSnapshot(histDb, 'B0TEST0001', 'ATVPDKIKX0DER', { priceCents: 1000, bestRank: 10 }) === false);
+    check('snapshot store: a changed value is always recorded',
+      histLib.recordSnapshot(histDb, 'B0TEST0001', 'ATVPDKIKX0DER', { priceCents: 900, bestRank: 12 }) === true);
+    const loadedSnaps = histLib.getSnapshots(histDb, 'B0TEST0001', 'ATVPDKIKX0DER');
+    check('snapshot load: oldest → newest with values intact', loadedSnaps.length === 2 && loadedSnaps[0].priceCents === 1000 && loadedSnaps[1].priceCents === 900 && loadedSnaps[1].bestRank === 12, loadedSnaps);
+    check('snapshot with all-null values is not recorded', histLib.recordSnapshot(histDb, 'B0TEST0001', 'ATVPDKIKX0DER', {}) === false && histLib.historySummary(histDb, 'B0TEST0001', 'ATVPDKIKX0DER').points === 2);
+    rawHist.close();
+  } finally {
+    child.kill('SIGTERM');
+    stub.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+}
+main().catch((e) => { console.error(e); process.exit(1); });
