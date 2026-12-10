@@ -33,6 +33,7 @@ const feesLib = require('./lib/fees');
 const historyLib = require('./lib/history');
 const productLib = require('./lib/product');
 const productsLib = require('./lib/products');
+const plansLib = require('./lib/plans');
 
 const PORT = process.env.PORT || 3000;
 
@@ -218,10 +219,14 @@ function requireAdmin(req, res, next) {
   next();
 }
 function publicUser(u) {
+  const info = plansLib.planInfo(u, PLANS);
   return {
     id: u.id, email: u.email, name: u.name, plan: u.plan, planStatus: u.plan_status,
     planExpiresAt: u.plan_expires_at,
     planRequested: u.plan_requested, createdAt: u.created_at,
+    effectivePlan: info.effectivePlan,
+    compPlan: info.compPlan, compUntil: info.compUntil, compActive: info.compActive,
+    discountPct: info.discountPct,
   };
 }
 function callsThisMonth(ownerId) {
@@ -398,7 +403,7 @@ app.post('/api/auth/change-password', requireCustomer, (req, res) => {
 
 /* ------------------------- live-call allowance ----------------------------- */
 function callState(user) {
-  const plan = PLANS[user.plan] || PLANS.free;
+  const plan = PLANS[plansLib.effectivePlanKey(user)] || PLANS.free;
   const used = callsThisMonth(user.id);
   return { used, cap: plan.liveCallsPerMonth, remaining: Math.max(0, plan.liveCallsPerMonth - used), planName: plan.name };
 }
@@ -427,10 +432,12 @@ function providerOr503(req, res, providerId) {
 }
 
 app.get('/api/overview', requireCustomer, (req, res) => {
-  const plan = PLANS[req.user.plan] || PLANS.free;
+  const effKey = plansLib.effectivePlanKey(req.user);
+  const plan = PLANS[effKey] || PLANS.free;
   res.json({
     user: publicUser(req.user),
-    plan: { key: req.user.plan, ...plan },
+    plan: { key: effKey, ...plan },
+    planInfo: plansLib.planInfo(req.user, PLANS),
     calls: callState(req.user),
     watchlist: { count: watchlistCount(req.user.id), limit: plan.watchlistLimit },
     providers: providerStatusList(),
@@ -835,7 +842,7 @@ function watchlistOut(w) {
 }
 app.get('/api/watchlist', requireCustomer, (req, res) => {
   const rows = db.prepare('SELECT * FROM watchlist WHERE owner_id=? ORDER BY created_at DESC').all(req.user.id);
-  const plan = PLANS[req.user.plan] || PLANS.free;
+  const plan = PLANS[plansLib.effectivePlanKey(req.user)] || PLANS.free;
   res.json({ items: rows.map(watchlistOut), count: rows.length, limit: plan.watchlistLimit });
 });
 app.post('/api/watchlist', requireCustomer, (req, res) => {
@@ -844,7 +851,7 @@ app.post('/api/watchlist', requireCustomer, (req, res) => {
   if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
   const existing = db.prepare('SELECT * FROM watchlist WHERE owner_id=? AND external_id=?').get(req.user.id, asin);
   if (existing) return res.json({ item: watchlistOut(existing), alreadySaved: true });
-  const plan = PLANS[req.user.plan] || PLANS.free;
+  const plan = PLANS[plansLib.effectivePlanKey(req.user)] || PLANS.free;
   if (watchlistCount(req.user.id) >= plan.watchlistLimit) {
     return res.status(402).json({
       error: `Your ${plan.name} plan watchlist holds up to ${plan.watchlistLimit} ASINs. Remove one or upgrade to save more.`,
@@ -891,9 +898,13 @@ app.delete('/api/watchlist/:id', requireCustomer, (req, res) => {
 app.post('/api/billing/request-plan', requireCustomer, (req, res) => {
   const planKey = String((req.body && req.body.plan) || '');
   if (!PLANS[planKey] || planKey === 'free') return res.status(400).json({ error: 'Choose a paid plan to request.' });
+  // A per-customer discount (admin-granted) applies to the recorded
+  // price too, so the amount the admin charges matches the discount.
+  const pct = plansLib.clampDiscount(req.user.discount_pct);
+  const finalPriceCents = Math.round(PLANS[planKey].priceCents * (100 - pct) / 100);
   db.prepare(`UPDATE users SET plan_requested=?, plan_request_price_cents=?, plan_requested_at=datetime('now') WHERE id=?`)
-    .run(planKey, PLANS[planKey].priceCents, req.user.id);
-  res.json({ ok: true, plan: planKey, finalPriceCents: PLANS[planKey].priceCents });
+    .run(planKey, finalPriceCents, req.user.id);
+  res.json({ ok: true, plan: planKey, finalPriceCents });
 });
 
 /* ---------------------------------- admin ---------------------------------- */
@@ -967,21 +978,40 @@ app.get('/api/admin/stats', requireAdmin, (req, res) => {
     providers: providerStatusList(),
   });
 });
+/* Audit trail for admin customer actions (comp grants, plan changes,
+ * discounts). Written for every mutation below; an audit failure must
+ * never break the action itself, but in practice it is a plain INSERT
+ * into a local table and simply succeeds. */
+function logAdminAction(req, targetUserId, action, detail) {
+  try {
+    db.prepare('INSERT INTO admin_actions (admin_email, target_user_id, action, detail) VALUES (?,?,?,?)')
+      .run(req.admin ? req.admin.email : '', Number(targetUserId), action, JSON.stringify(detail || {}));
+  } catch (e) { /* never fail the admin action on an audit write */ }
+}
 function adminCustomerRow(u) {
+  const info = plansLib.planInfo(u, PLANS);
+  const last = db.prepare('SELECT MAX(created_at) AS t FROM search_calls WHERE owner_id=?').get(u.id);
   return {
     id: u.id, email: u.email, name: u.name, plan: u.plan, planStatus: u.plan_status,
     status: u.status, planExpiresAt: u.plan_expires_at,
     planRequested: u.plan_requested, planRequestPriceCents: u.plan_request_price_cents,
     adminNote: u.admin_note, createdAt: u.created_at,
     callsThisMonth: callsThisMonth(u.id), watchlistCount: watchlistCount(u.id),
+    basePlan: info.basePlan, effectivePlan: info.effectivePlan,
+    compPlan: info.compPlan, compUntil: info.compUntil, compActive: info.compActive,
+    discountPct: info.discountPct,
+    lastActivityAt: last ? last.t : null,
   };
 }
 app.get('/api/admin/customers', requireAdmin, (req, res) => {
   const q = String(req.query.q || '').trim();
-  const rows = q
-    ? db.prepare('SELECT * FROM users WHERE email LIKE ? OR name LIKE ? ORDER BY created_at DESC LIMIT 200').all(`%${q}%`, `%${q}%`)
-    : db.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 200').all();
-  res.json({ customers: rows.map(adminCustomerRow) });
+  const limit = Math.min(200, Math.max(1, intOrNull(req.query.limit) || 50));
+  const offset = Math.max(0, intOrNull(req.query.offset) || 0);
+  const where = q ? 'WHERE email LIKE ? OR name LIKE ?' : '';
+  const args = q ? [`%${q}%`, `%${q}%`] : [];
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM users ${where}`).get(...args).n;
+  const rows = db.prepare(`SELECT * FROM users ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
+  res.json({ customers: rows.map(adminCustomerRow), total, limit, offset });
 });
 app.get('/api/admin/customers/:id', requireAdmin, (req, res) => {
   const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id);
@@ -994,7 +1024,72 @@ app.post('/api/admin/customers/:id/plan', requireAdmin, (req, res) => {
   const durationDays = req.body && req.body.durationDays != null ? Number(req.body.durationDays) : null;
   const updated = activatePlan(Number(req.params.id), planKey, durationDays);
   if (!updated) return res.status(404).json({ error: 'Customer not found.' });
+  logAdminAction(req, updated.id, 'plan_change', { plan: planKey, durationDays });
   res.json({ customer: adminCustomerRow(updated) });
+});
+/* Complimentary plan: overrides the effective plan (lib/plans.js) until
+ * comp_until; the base plan underneath is untouched, so revoking (or
+ * expiry) falls straight back to it. Grant by {plan, days} or
+ * {plan, until}. */
+app.post('/api/admin/customers/:id/comp', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(Number(req.params.id));
+  if (!user) return res.status(404).json({ error: 'Customer not found.' });
+  const planKey = String(b.plan || '');
+  if (!PLANS[planKey]) return res.status(400).json({ error: 'Unknown plan.' });
+  let until = null;
+  if (b.days != null && b.days !== '') {
+    const days = Number(b.days);
+    if (!Number.isInteger(days) || days < 1 || days > 3650) {
+      return res.status(400).json({ error: 'Days must be a whole number between 1 and 3650.' });
+    }
+    until = new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
+  } else if (b.until != null && b.until !== '') {
+    const t = Date.parse(String(b.until));
+    if (!Number.isFinite(t)) return res.status(400).json({ error: 'Until must be a valid date.' });
+    if (t <= Date.now()) return res.status(400).json({ error: 'Until must be in the future.' });
+    until = new Date(t).toISOString();
+  } else {
+    return res.status(400).json({ error: 'Provide days or until for the complimentary plan.' });
+  }
+  db.prepare('UPDATE users SET comp_plan=?, comp_until=? WHERE id=?').run(planKey, until, user.id);
+  logAdminAction(req, user.id, 'comp_grant', { plan: planKey, until });
+  res.json({ customer: adminCustomerRow(db.prepare('SELECT * FROM users WHERE id=?').get(user.id)) });
+});
+app.post('/api/admin/customers/:id/comp/revoke', requireAdmin, (req, res) => {
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(Number(req.params.id));
+  if (!user) return res.status(404).json({ error: 'Customer not found.' });
+  const previous = { plan: user.comp_plan, until: user.comp_until };
+  db.prepare('UPDATE users SET comp_plan=NULL, comp_until=NULL WHERE id=?').run(user.id);
+  logAdminAction(req, user.id, 'comp_revoke', previous);
+  res.json({ customer: adminCustomerRow(db.prepare('SELECT * FROM users WHERE id=?').get(user.id)) });
+});
+/* Per-customer discount: 0–90% off the base plan's price (display and
+ * recorded plan-request price — there is no live checkout to charge).
+ * 0 clears the discount. */
+app.post('/api/admin/customers/:id/discount', requireAdmin, (req, res) => {
+  const user = db.prepare('SELECT * FROM users WHERE id=?').get(Number(req.params.id));
+  if (!user) return res.status(404).json({ error: 'Customer not found.' });
+  const raw = req.body ? req.body.pct : null;
+  const pct = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isInteger(pct) || pct < 0 || pct > 90) {
+    return res.status(400).json({ error: 'Discount must be a whole number between 0 and 90.' });
+  }
+  db.prepare('UPDATE users SET discount_pct=? WHERE id=?').run(pct, user.id);
+  logAdminAction(req, user.id, 'discount_set', { pct });
+  res.json({ customer: adminCustomerRow(db.prepare('SELECT * FROM users WHERE id=?').get(user.id)) });
+});
+app.get('/api/admin/customers/:id/actions', requireAdmin, (req, res) => {
+  const user = db.prepare('SELECT id FROM users WHERE id=?').get(Number(req.params.id));
+  if (!user) return res.status(404).json({ error: 'Customer not found.' });
+  const rows = db.prepare('SELECT * FROM admin_actions WHERE target_user_id=? ORDER BY id DESC LIMIT 100').all(user.id);
+  res.json({
+    actions: rows.map((r) => {
+      let detail = {};
+      try { detail = JSON.parse(r.detail || '{}'); } catch (e) { detail = {}; }
+      return { id: r.id, adminEmail: r.admin_email, action: r.action, detail, createdAt: r.created_at };
+    }),
+  });
 });
 app.post('/api/admin/customers/:id/status', requireAdmin, (req, res) => {
   const status = req.body && req.body.status === 'suspended' ? 'suspended' : 'active';
