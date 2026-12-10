@@ -571,6 +571,94 @@ async function main() {
     const untrk404 = await call('customer', 'DELETE', '/api/tracked/B08TESTAS1');
     check('untracking twice → 404', untrk404.status === 404, untrk404.status);
 
+    // ---- admin customer management: comp plans, discounts, audit ----
+    // (The customer is on base plan Starter here, granted in the cap test.)
+    const mgmtList = await call('admin', 'GET', '/api/admin/customers?q=user@test');
+    const mgmtRow = (mgmtList.json.customers || []).find((c) => c.email === 'user@test.com');
+    check('admin customers: search finds the customer with base/effective plan fields',
+      Boolean(mgmtRow) && mgmtRow.basePlan === 'starter' && mgmtRow.effectivePlan === 'starter' && mgmtRow.compActive === false && mgmtRow.discountPct === 0, mgmtList.json);
+    const mgmtId = mgmtRow.id;
+    const noMatch = await call('admin', 'GET', '/api/admin/customers?q=zzz-nobody');
+    check('admin customers: search with no match is empty', noMatch.json.customers.length === 0 && noMatch.json.total === 0, noMatch.json);
+    const custPage1 = await call('admin', 'GET', '/api/admin/customers?limit=1&offset=0');
+    check('admin customers: pagination limit/offset + total', custPage1.json.customers.length === 1 && custPage1.json.total >= 1 && custPage1.json.limit === 1, custPage1.json);
+    const custHitsAdmin = await call('customer', 'GET', '/api/admin/customers');
+    check('admin customers list is admin-only', custHitsAdmin.status === 401, custHitsAdmin.status);
+    const custComp = await call('customer', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'pro', days: 30 });
+    check('comp grant is admin-only', custComp.status === 401, custComp.status);
+
+    // Base plan change (audited), then restore to Starter.
+    const toGrowth = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/plan`, { plan: 'growth' });
+    check('admin plan change moves base + effective plan', toGrowth.json.customer.basePlan === 'growth' && toGrowth.json.customer.effectivePlan === 'growth', toGrowth.json);
+    await call('admin', 'POST', `/api/admin/customers/${mgmtId}/plan`, { plan: 'starter' });
+
+    // Comp grant by days → effective plan upgrades everywhere it is gated.
+    const compGrant = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'pro', days: 30 });
+    check('comp grant (days): active, effective = Pro over base Starter, until ~30d out',
+      compGrant.status === 200 && compGrant.json.customer.compActive === true && compGrant.json.customer.compPlan === 'pro' &&
+      compGrant.json.customer.effectivePlan === 'pro' && compGrant.json.customer.basePlan === 'starter' &&
+      Date.parse(compGrant.json.customer.compUntil) > Date.now() + 29 * 24 * 3600 * 1000, compGrant.json);
+    const ovComp = await call('customer', 'GET', '/api/overview');
+    check('customer overview gates on the comp plan (Pro cap 2000)',
+      ovComp.json.plan.key === 'pro' && ovComp.json.calls.cap === 2000 && ovComp.json.planInfo.compActive === true, ovComp.json);
+
+    // Comp grant by explicit until date replaces the previous comp.
+    const untilIso = new Date(Date.now() + 10 * 24 * 3600 * 1000).toISOString();
+    const compUntil = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'growth', until: untilIso });
+    check('comp grant (until): effective plan = Growth until the given date',
+      compUntil.status === 200 && compUntil.json.customer.effectivePlan === 'growth' && compUntil.json.customer.compUntil === untilIso, compUntil.json);
+
+    // Comp validation.
+    const compNoPlan = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'nope', days: 5 });
+    check('comp grant rejects an unknown plan', compNoPlan.status === 400, compNoPlan.status);
+    const compNoTerm = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'pro' });
+    check('comp grant requires days or until', compNoTerm.status === 400, compNoTerm.status);
+    const compPast = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'pro', until: new Date(Date.now() - 1000).toISOString() });
+    check('comp grant rejects a past until date', compPast.status === 400, compPast.status);
+    const compGhost = await call('admin', 'POST', '/api/admin/customers/999999/comp', { plan: 'pro', days: 5 });
+    check('comp grant for an unknown customer → 404', compGhost.status === 404, compGhost.status);
+
+    // Revoke → effective plan falls back to base.
+    const compRevoke = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp/revoke`, {});
+    check('comp revoke: effective plan falls back to base (Starter)',
+      compRevoke.status === 200 && compRevoke.json.customer.compActive === false && compRevoke.json.customer.compPlan === null && compRevoke.json.customer.effectivePlan === 'starter', compRevoke.json);
+
+    // Discount: set, customer-side price, bounds, unknown user, clear.
+    // Starter base price is 1900¢; 20% off → 1520¢.
+    const disc = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/discount`, { pct: 20 });
+    check('discount set: 20% recorded on the customer', disc.status === 200 && disc.json.customer.discountPct === 20, disc.json);
+    const ovDisc = await call('customer', 'GET', '/api/overview');
+    check('customer overview shows discounted base-plan price (1900 → 1520)',
+      ovDisc.json.planInfo.discountPct === 20 && ovDisc.json.planInfo.basePriceCents === 1900 && ovDisc.json.planInfo.priceCents === 1520, ovDisc.json.planInfo);
+    const disc91 = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/discount`, { pct: 91 });
+    check('discount above 90 is rejected', disc91.status === 400, disc91.status);
+    const discNeg = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/discount`, { pct: -5 });
+    check('negative discount is rejected', discNeg.status === 400, discNeg.status);
+    const discGhost = await call('admin', 'POST', '/api/admin/customers/999999/discount', { pct: 10 });
+    check('discount for an unknown customer → 404', discGhost.status === 404, discGhost.status);
+    const discClear = await call('admin', 'POST', `/api/admin/customers/${mgmtId}/discount`, { pct: 0 });
+    check('discount 0 clears it', discClear.status === 200 && discClear.json.customer.discountPct === 0, discClear.json);
+
+    // Audit trail: every action above was recorded under the admin.
+    const acts = await call('admin', 'GET', `/api/admin/customers/${mgmtId}/actions`);
+    const kinds = (acts.json.actions || []).map((a) => a.action);
+    check('audit: plan_change, comp_grant, comp_revoke, discount_set all recorded',
+      acts.status === 200 && ['plan_change', 'comp_grant', 'comp_revoke', 'discount_set'].every((k) => kinds.includes(k)) &&
+      acts.json.actions.every((a) => a.adminEmail === 'admin@test.com'), acts.json);
+
+    // Effective-plan helper, pure: expired comp falls back, open-ended comp holds.
+    const plansHelper = require('../lib/plans');
+    const pastIso = new Date(Date.now() - 3600 * 1000).toISOString();
+    const futureIso = new Date(Date.now() + 3600 * 1000).toISOString();
+    check('helper: expired comp falls back to the base plan',
+      plansHelper.effectivePlanKey({ plan: 'free', comp_plan: 'pro', comp_until: pastIso }) === 'free');
+    check('helper: active comp wins; open-ended comp (null until) wins',
+      plansHelper.effectivePlanKey({ plan: 'free', comp_plan: 'pro', comp_until: futureIso }) === 'pro' &&
+      plansHelper.effectivePlanKey({ plan: 'free', comp_plan: 'pro', comp_until: null }) === 'pro');
+    check('helper: planInfo discount math (Growth 4900 at 20% → 3920) and clamp',
+      (() => { const info = plansHelper.planInfo({ plan: 'growth', discount_pct: 20 }, { growth: { priceCents: 4900 } }); return info.priceCents === 3920 && info.basePriceCents === 4900 && info.effectivePlan === 'growth'; })() &&
+      plansHelper.clampDiscount(150) === 90 && plansHelper.clampDiscount(-3) === 0);
+
     // Password reset round-trip (token exposed only because the test env sets EXPOSE_RESET_TOKEN=1).
     const forgot = await call(null, 'POST', '/api/auth/forgot', { email: 'user@test.com' });
     check('forgot returns a dev reset token in test env', Boolean(forgot.json.devResetToken));
