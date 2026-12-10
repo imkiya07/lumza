@@ -366,6 +366,18 @@ async function main() {
       appJs.includes('lumza-theme') && appJs.includes("parts[1] === 'finder'") && appJs.includes("parts[1] === 'deals'") && appJs.includes("parts[1] === 'calculator'") &&
       appJs.includes('finderPage') && appJs.includes('dealsPage') && appJs.includes('calculatorPage') &&
       appJs.includes('No price history yet') && appJs.includes('Frequently asked questions'), appJs.length);
+    const stylesCss = await fetch(`http://127.0.0.1:${appPort}/styles.css`).then((r) => r.text());
+    check('app shell: sidebar toggle swaps aria labels and persists state in lumza_sidebar',
+      appJs.includes("const SIDEBAR_STORAGE_KEY = 'lumza_sidebar'") && appJs.includes('sidebarPreference()') &&
+      appJs.includes("'Expand sidebar'") && appJs.includes("'Collapse sidebar'") && appJs.includes('aria-expanded') &&
+      appJs.includes("applySidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'), true)"), appJs.length);
+    check('app shell: collapsed nav keeps title tooltips and narrow expanded sidebar uses a backdrop drawer',
+      appJs.includes('title="${label}"') && appJs.includes('sidebarBackdrop') && home.includes('id="sidebarBackdrop"') &&
+      stylesCss.includes('.sb-backdrop') && stylesCss.includes('@media (max-width:760px)') &&
+      stylesCss.includes('body.app-layout:not(.sidebar-collapsed) #sidebar'), stylesCss.length);
+    check('landing header: mobile nav is a single scrollable row below the logo/actions row',
+      stylesCss.includes('header.site nav.main') && stylesCss.includes('flex-wrap:nowrap') &&
+      stylesCss.includes('overflow-x:auto') && stylesCss.includes('white-space:nowrap'), stylesCss.length);
     // Client-side fee mirror: pull the two pure functions out of app.js
     // and verify they agree with the server's hand-computed fee values.
     const clientFees = new Function(
