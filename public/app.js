@@ -251,6 +251,8 @@ async function overviewPage() {
     $('#ov').innerHTML = `<div class="cols">
       <div class="card"><h3>Your plan</h3><p class="kpi">${esc(o.plan.name)}</p>
         <p>Live Amazon calls this month: <b>${o.calls.used}/${o.calls.cap}</b></p>
+        ${o.planInfo && o.planInfo.compActive ? `<p class="small" style="margin-top:6px"><b>Complimentary (free)${o.planInfo.compUntil ? ` until ${esc(String(o.planInfo.compUntil).slice(0, 10))}` : ''}</b></p>` : ''}
+        ${o.planInfo && o.planInfo.discountPct > 0 ? `<p class="small" style="margin-top:6px">${num(o.planInfo.discountPct)}% discount on your plan price: <b>${money(o.planInfo.priceCents)}/mo</b></p>` : ''}
         <p style="margin-top:10px"><a class="btn small" href="#/app/billing">Manage plan</a></p></div>
       <div class="card"><h3>Watchlist</h3><p class="kpi">${o.watchlist.count}<span class="small muted"> / ${o.watchlist.limit}</span></p>
         <p>ASINs you are tracking for price and rank changes.</p>
@@ -1024,6 +1026,8 @@ async function billingPage() {
     const o = await api('/api/overview');
     $('#bl').innerHTML = `<div class="card"><h3>Current plan: ${esc(o.plan.name)}</h3>
       <p>Live Amazon calls this month: <b>${o.calls.used}/${o.calls.cap}</b> · Watchlist: <b>${o.watchlist.count}/${o.watchlist.limit}</b></p>
+      ${o.planInfo && o.planInfo.compActive ? `<p class="small" style="margin-top:8px"><b>${esc(o.plan.name)} — complimentary (free)${o.planInfo.compUntil ? ` until ${esc(String(o.planInfo.compUntil).slice(0, 10))}` : ''}</b>, granted by our team. Your underlying plan is ${esc(planNameOf(o.planInfo.basePlan))}.</p>` : ''}
+      ${o.planInfo && o.planInfo.discountPct > 0 ? `<p class="small" style="margin-top:8px">Your price: <b>${money(o.planInfo.basePriceCents)} → ${money(o.planInfo.priceCents)}/mo</b> with your ${num(o.planInfo.discountPct)}% discount.</p>` : ''}
       ${o.user.planRequested ? `<p class="small" style="margin-top:8px">You have a pending request for the <b>${esc(o.user.planRequested)}</b> plan — it will be activated once payment is arranged.</p>` : ''}
       </div><h2 style="margin-top:24px">Upgrade</h2>
       <div class="grid">${Object.entries(PLANS).filter(([k]) => k !== 'free').map(([k, p]) => `<div class="card"><h3>${esc(p.name)}</h3>
@@ -1098,6 +1102,13 @@ async function adminStatsPage() {
       <p style="margin-top:10px"><a class="btn small" href="#/admin/providers">Manage providers</a></p></div>`;
   } catch (e) { $('#ac').innerHTML = errBox(e); }
 }
+function planNameOf(k) { return (PLANS[k] && PLANS[k].name) || k || '—'; }
+function planBadges(c) {
+  let h = '';
+  if (c.compActive) h += ` <span class="badge up">${c.compUntil ? `FREE until ${esc(String(c.compUntil).slice(0, 10))}` : 'FREE — complimentary'}</span>`;
+  if (c.discountPct > 0) h += ` <span class="badge">${num(c.discountPct)}% off</span>`;
+  return h;
+}
 async function adminCustomersPage() {
   view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('customers')}
     <form id="cq" class="rowflex" style="margin-bottom:12px"><input name="q" placeholder="Search email or name…" style="flex:1"><button class="btn small" type="submit">Search</button></form>
@@ -1105,10 +1116,10 @@ async function adminCustomersPage() {
   wireAdminOut();
   const load = async (q) => {
     try {
-      const r = await api(`/api/admin/customers${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+      const r = await api(`/api/admin/customers?limit=200${q ? `&q=${encodeURIComponent(q)}` : ''}`);
       $('#ac').innerHTML = r.customers.length ? `<table class="tbl"><tr><th>Customer</th><th>Plan</th><th>Status</th><th class="num">Calls/mo</th><th>Requested</th><th></th></tr>
         ${r.customers.map((c) => `<tr><td>${esc(c.email)}<br><span class="small muted">${esc(c.name || '')}</span></td>
-          <td>${esc(c.plan)} (${esc(c.planStatus)})</td><td>${esc(c.status)}</td><td class="num">${num(c.callsThisMonth)}</td>
+          <td>${esc(planNameOf(c.plan))}${c.effectivePlan && c.effectivePlan !== c.plan ? ` → <b>${esc(planNameOf(c.effectivePlan))}</b>` : ''} (${esc(c.planStatus)})${planBadges(c)}</td><td>${esc(c.status)}</td><td class="num">${num(c.callsThisMonth)}</td>
           <td>${c.planRequested ? esc(c.planRequested) : '—'}</td>
           <td><button class="btn small ghost" data-manage="${c.id}">Manage</button></td></tr>`).join('')}</table><div id="manageBox"></div>`
         : '<p>No customers found.</p>';
@@ -1130,12 +1141,45 @@ async function manageCustomer(id) {
         <label>&nbsp;<button class="btn small" id="mApply">Apply plan</button></label>
         <label>&nbsp;<button class="btn small ghost" id="mStatus">${c.status === 'suspended' ? 'Reactivate' : 'Suspend'}</button></label>
       </div>
+      <div class="formrow">
+        <label>Complimentary plan<select id="mCompPlan">${Object.entries(PLANS).map(([k, p]) => `<option value="${k}" ${k === (c.compPlan || 'pro') ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+        <label>Days<input id="mCompDays" type="number" min="1" max="3650" value="30"></label>
+        <label>&nbsp;<button class="btn small" id="mCompGrant">Grant free</button></label>
+        ${c.compPlan ? '<label>&nbsp;<button class="btn small ghost" id="mCompRevoke">Revoke comp</button></label>' : ''}
+      </div>
+      <p class="small muted">${c.compActive
+        ? `Complimentary ${esc(planNameOf(c.compPlan))} is ACTIVE${c.compUntil ? ` until ${esc(String(c.compUntil).slice(0, 10))}` : ' (no end date)'} — the customer effectively has this plan.`
+        : (c.compPlan ? `A complimentary ${esc(planNameOf(c.compPlan))} grant is on record but has expired — the customer is on their base plan.` : 'No complimentary plan granted.')}</p>
+      <div class="formrow">
+        <label>Discount % (0–90, 0 clears)<input id="mDisc" type="number" min="0" max="90" value="${num(c.discountPct || 0)}"></label>
+        <label>&nbsp;<button class="btn small" id="mDiscSet">Set discount</button></label>
+      </div>
       <label>Admin note</label><input id="mNote" value="${esc(c.adminNote || '')}">
       <p style="margin-top:10px"><button class="btn small ghost" id="mNoteBtn">Save note</button>
       <button class="btn small danger" id="mDel">Delete customer</button></p><div id="mOut"></div></div>`;
     $('#mApply').addEventListener('click', async () => {
       try { await api(`/api/admin/customers/${id}/plan`, { method: 'POST', body: JSON.stringify({ plan: $('#mPlan').value, durationDays: $('#mDays').value ? Number($('#mDays').value) : null }) }); $('#mOut').innerHTML = '<div class="ok">Plan updated.</div>'; }
       catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+    const refreshWith = async (msg) => { await manageCustomer(id); const out = $('#mOut'); if (out) out.innerHTML = `<div class="ok">${msg}</div>`; };
+    $('#mCompGrant').addEventListener('click', async () => {
+      try {
+        await api(`/api/admin/customers/${id}/comp`, { method: 'POST', body: JSON.stringify({ plan: $('#mCompPlan').value, days: Number($('#mCompDays').value) }) });
+        await refreshWith('Complimentary plan granted.');
+      } catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+    const revokeBtn = $('#mCompRevoke');
+    if (revokeBtn) revokeBtn.addEventListener('click', async () => {
+      try {
+        await api(`/api/admin/customers/${id}/comp/revoke`, { method: 'POST', body: '{}' });
+        await refreshWith('Complimentary plan revoked.');
+      } catch (e) { $('#mOut').innerHTML = errBox(e); }
+    });
+    $('#mDiscSet').addEventListener('click', async () => {
+      try {
+        await api(`/api/admin/customers/${id}/discount`, { method: 'POST', body: JSON.stringify({ pct: Number($('#mDisc').value) }) });
+        await refreshWith('Discount updated.');
+      } catch (e) { $('#mOut').innerHTML = errBox(e); }
     });
     $('#mStatus').addEventListener('click', async () => {
       try { await api(`/api/admin/customers/${id}/status`, { method: 'POST', body: JSON.stringify({ status: c.status === 'suspended' ? 'active' : 'suspended' }) }); manageCustomer(id); }
