@@ -29,12 +29,57 @@ function applyTheme(t) {
   const btn = $('#themeToggle');
   if (btn) btn.innerHTML = theme === 'light' ? '☀️ <span>Light theme</span>' : '🌙 <span>Dark theme</span>';
 }
-function sidebarCollapsed() {
-  try { return localStorage.getItem('lumza-sidebar-collapsed') === '1'; } catch (e) { return false; }
+const SIDEBAR_STORAGE_KEY = 'lumza_sidebar';
+let sidebarState = null;
+let sidebarResizeWired = false;
+function sidebarPreference() {
+  try {
+    const value = localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    return value === 'collapsed' || value === 'expanded' ? value : null;
+  } catch (e) { return null; }
 }
-function applySidebarCollapsed(collapsed) {
-  document.body.classList.toggle('sidebar-collapsed', collapsed);
-  try { localStorage.setItem('lumza-sidebar-collapsed', collapsed ? '1' : '0'); } catch (e) { /* ignore */ }
+function defaultSidebarCollapsed() {
+  if (typeof window !== 'undefined' && window.matchMedia) return window.matchMedia('(max-width: 1023px)').matches;
+  return typeof window !== 'undefined' ? window.innerWidth < 1024 : false;
+}
+function sidebarCollapsed() {
+  if (sidebarState !== null) return sidebarState;
+  const preference = sidebarPreference();
+  return preference ? preference === 'collapsed' : defaultSidebarCollapsed();
+}
+function sidebarBackdropEl() {
+  const backdrop = $('#sidebarBackdrop');
+  if (backdrop && !backdrop.dataset.wired) {
+    backdrop.dataset.wired = '1';
+    backdrop.addEventListener('click', () => applySidebarCollapsed(true));
+  }
+  return backdrop;
+}
+function syncSidebarChrome() {
+  const collapsed = document.body.classList.contains('sidebar-collapsed');
+  const btn = $('#sbCollapse');
+  if (btn) {
+    const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-expanded', String(!collapsed));
+  }
+  const backdrop = sidebarBackdropEl();
+  if (backdrop) {
+    backdrop.hidden = !(document.body.classList.contains('app-layout') && !collapsed && window.innerWidth <= 760);
+  }
+  if (!sidebarResizeWired && typeof window !== 'undefined') {
+    sidebarResizeWired = true;
+    window.addEventListener('resize', syncSidebarChrome);
+  }
+}
+function applySidebarCollapsed(collapsed, persist) {
+  sidebarState = Boolean(collapsed);
+  document.body.classList.toggle('sidebar-collapsed', sidebarState);
+  if (persist) {
+    try { localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarState ? 'collapsed' : 'expanded'); } catch (e) { /* ignore */ }
+  }
+  syncSidebarChrome();
 }
 
 async function api(path, opts) {
@@ -83,21 +128,25 @@ function sidebarActiveKey() {
   if (parts[1] === 'asin') return '#/app/research';
   return `#/app${parts[1] ? '/' + parts[1] : ''}`;
 }
-function sidebarHtml() {
+function sidebarHtml(collapsed) {
   const active = sidebarActiveKey();
   const b = esc(SITE.brandName);
+  const toggleLabel = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
   return `<div class="sb-head"><a class="logo" href="#/app">${b.replace(/(\w+)$/, '<span>$1</span>')}</a>
-    <button id="sbCollapse" class="sb-btn" title="Collapse sidebar">☰</button></div>
-  <nav class="sb-nav">${SIDEBAR_GROUPS.map(([group, links]) => `<div class="sb-group">${group}</div>${links.map(([h, label, ico]) => `<a href="${h}" class="${h === active ? 'on' : ''}"><span class="sb-ico">${ico}</span><span class="sb-label">${label}</span></a>`).join('')}`).join('')}</nav>
+    <button id="sbCollapse" class="sb-btn" title="${toggleLabel}" aria-label="${toggleLabel}" aria-expanded="${String(!collapsed)}">☰</button></div>
+  <nav class="sb-nav">${SIDEBAR_GROUPS.map(([group, links]) => `<div class="sb-group">${group}</div>${links.map(([h, label, ico]) => `<a href="${h}" title="${label}" class="${h === active ? 'on' : ''}"><span class="sb-ico">${ico}</span><span class="sb-label">${label}</span></a>`).join('')}`).join('')}</nav>
   <div class="sb-foot">
-    <button id="themeToggle" class="sb-btn wide">${currentTheme() === 'light' ? '☀️ <span>Light theme</span>' : '🌙 <span>Dark theme</span>'}</button>
+    <button id="themeToggle" class="sb-btn wide" title="Toggle theme" aria-label="Toggle theme">${currentTheme() === 'light' ? '☀️ <span>Light theme</span>' : '🌙 <span>Dark theme</span>'}</button>
     <a href="#" id="sbLogout">Log out (${esc(me ? me.email : '')})</a>
   </div>`;
 }
 async function doLogout() {
   await api('/api/auth/logout', { method: 'POST' });
   me = null;
+  sidebarState = null;
   document.body.classList.remove('app-layout', 'sidebar-collapsed');
+  const backdrop = $('#sidebarBackdrop');
+  if (backdrop) backdrop.hidden = true;
   location.hash = '#/';
   route();
 }
@@ -106,12 +155,16 @@ function renderChrome() {
   const b = esc(SITE.brandName);
   const appRoute = Boolean(me) && (location.hash || '#/').indexOf('#/app') === 0;
   document.body.classList.toggle('app-layout', appRoute);
-  applySidebarCollapsed(sidebarCollapsed());
   const sb = document.getElementById('sidebar');
   if (appRoute) {
     sb.hidden = false;
-    sb.innerHTML = sidebarHtml();
-    $('#sbCollapse').addEventListener('click', () => applySidebarCollapsed(!document.body.classList.contains('sidebar-collapsed')));
+    const collapsed = sidebarCollapsed();
+    sb.innerHTML = sidebarHtml(collapsed);
+    applySidebarCollapsed(collapsed, false);
+    $('#sbCollapse').addEventListener('click', () => applySidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'), true));
+    sb.querySelectorAll('.sb-nav a').forEach((link) => link.addEventListener('click', () => {
+      if (window.innerWidth <= 760) applySidebarCollapsed(true, false);
+    }));
     $('#themeToggle').addEventListener('click', () => applyTheme(currentTheme() === 'light' ? 'dark' : 'light'));
     $('#sbLogout').addEventListener('click', async (e) => { e.preventDefault(); await doLogout(); });
     $('#topbar').innerHTML = `<header class="site">
@@ -120,6 +173,8 @@ function renderChrome() {
   } else {
     sb.hidden = true;
     sb.innerHTML = '';
+    const backdrop = $('#sidebarBackdrop');
+    if (backdrop) backdrop.hidden = true;
     $('#topbar').innerHTML = `<header class="site">
     <a class="logo" href="#/">${b.replace(/(\w+)$/, '<span>$1</span>')}</a>
     <nav class="main">

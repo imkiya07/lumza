@@ -137,10 +137,11 @@ html[data-theme="light"] tr.unread td{background:rgba(38,132,255,.06)}
  * pages keep the existing top bar; the sidebar is hidden there. */
 #sidebar{display:none}
 body.app-layout #sidebar{
-  display:flex;flex-direction:column;position:fixed;left:0;top:0;bottom:0;width:232px;
+  display:flex;flex-direction:column;position:fixed;left:0;top:0;bottom:0;width:220px;
   background:var(--panel);border-right:1px solid var(--line);z-index:50;
 }
-body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-left:232px}
+body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-left:220px}
+.sb-backdrop{position:fixed;inset:0;background:rgba(3,10,18,.55);z-index:70}
 .sb-head{display:flex;align-items:center;gap:8px;padding:14px 14px 10px;border-bottom:1px solid var(--line)}
 .sb-head .logo{flex:1;font-size:19px}
 .sb-btn{background:transparent;border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:6px 10px;font-size:14px;cursor:pointer}
@@ -154,21 +155,31 @@ body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-l
 .sb-ico{width:20px;text-align:center;flex:none}
 .sb-foot{border-top:1px solid var(--line);padding:12px 14px;display:flex;flex-direction:column;gap:8px}
 .sb-foot a{font-size:13px;color:var(--muted)}
-/* Collapsed: icons only. Narrow screens collapse automatically. */
-body.app-layout.sidebar-collapsed #sidebar{width:60px}
-body.app-layout.sidebar-collapsed #topbar,body.app-layout.sidebar-collapsed #view,body.app-layout.sidebar-collapsed #sitefoot{margin-left:60px}
+/* Collapsed: icons only, with the nav labels available as tooltips. */
+body.app-layout.sidebar-collapsed #sidebar{width:56px}
+body.app-layout.sidebar-collapsed #topbar,body.app-layout.sidebar-collapsed #view,body.app-layout.sidebar-collapsed #sitefoot{margin-left:56px}
+body.app-layout.sidebar-collapsed .sb-head{justify-content:center;padding-left:6px;padding-right:6px}
 body.app-layout.sidebar-collapsed .sb-head .logo,body.app-layout.sidebar-collapsed .sb-group,
 body.app-layout.sidebar-collapsed .sb-label,body.app-layout.sidebar-collapsed .sb-foot .sb-btn span,
 body.app-layout.sidebar-collapsed .sb-foot a{display:none}
 body.app-layout.sidebar-collapsed .sb-nav a{justify-content:center;padding:10px 0}
 body.app-layout.sidebar-collapsed .sb-foot .sb-btn{text-align:center;padding:6px 0}
-@media (max-width:860px){
-  body.app-layout #sidebar{width:60px}
-  body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-left:60px}
-  body.app-layout .sb-head .logo,body.app-layout .sb-group,body.app-layout .sb-label,
-  body.app-layout .sb-foot .sb-btn span,body.app-layout .sb-foot a{display:none}
-  body.app-layout .sb-nav a{justify-content:center;padding:10px 0}
-  body.app-layout .sb-foot .sb-btn{text-align:center;padding:6px 0}
+/* On narrow screens an expanded sidebar is a drawer above the content;
+ * the collapsed strip keeps its normal 56px layout lane. */
+@media (max-width:760px){
+  body.app-layout #topbar,body.app-layout #view,body.app-layout #sitefoot{margin-left:56px}
+  body.app-layout:not(.sidebar-collapsed) #sidebar{width:220px;z-index:90;box-shadow:18px 0 42px rgba(0,0,0,.28)}
+}
+/* Public header: at mobile width the logo/actions stay on row one and
+ * the links get one horizontally scrollable row instead of wrapping. */
+@media (max-width:760px){
+  body:not(.app-layout) header.site{flex-wrap:wrap;row-gap:8px;padding-top:12px;padding-bottom:12px}
+  body:not(.app-layout) header.site nav.main{
+    order:2;flex:0 0 100%;margin-left:0;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px;
+  }
+  body:not(.app-layout) header.site nav.main::-webkit-scrollbar{display:none}
+  body:not(.app-layout) header.site nav.main a{flex:none;white-space:nowrap}
 }
 /* FAQ section on the public homepage */
 .faq{margin-top:36px}
