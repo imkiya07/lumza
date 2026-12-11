@@ -191,3 +191,8 @@ body.app-layout.sidebar-collapsed .sb-foot .sb-btn{text-align:center;padding:6px
 .faq details{margin:10px 0}
 .faq summary{font-size:15px}
 .faq p{color:var(--muted);font-size:14px;margin:8px 0 0}
+/* Deals cards (Finder deals mode): the recorded was-price struck
+ * through next to the current price, and the source note under the
+ * stats naming the Lumza data that proves the saving. */
+.was-price{color:var(--muted);font-size:15px;font-weight:600}
+.deal-note{margin-top:8px;line-height:1.5}

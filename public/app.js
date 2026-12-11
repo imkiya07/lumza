@@ -130,6 +130,7 @@ const SIDEBAR_GROUPS = [
     ['#/app', 'Dashboard', '▦'],
     ['#/app/research', 'Product Analysis', '🔎'],
     ['#/app/finder', 'Product Finder', '🧭'],
+    ['#/app/finder/deals', 'Deals', '🔥'],
     ['#/app/deals', 'Deals Finder', '📉'],
   ]],
   ['SOURCING', [
@@ -362,6 +363,33 @@ function researchCard(it) {
     <p style="margin-top:10px"><a class="btn small" href="#/app/asin/${encodeURIComponent(it.asin)}">Details</a>
     <button class="btn small ghost" data-save="${esc(it.asin)}">Watch</button></p></div>`;
 }
+/* Finder card for a Deals row (GET /api/finder/deals): the usual
+ * product facts plus the deal evidence — current price, the recorded
+ * was-price struck through, a −N% badge, and a source note naming
+ * exactly which Lumza data proves the saving. No list price is ever
+ * shown: Lumza does not hold one. */
+function dealCard(it) {
+  const d = it.deal || {};
+  const badges = [];
+  if (d.drop_pct != null) badges.push(`<span class="badge up">−${d.drop_pct}%</span>`);
+  if (d.below_buybox_pct != null) badges.push(`<span class="badge new">−${d.below_buybox_pct}% below Buy Box</span>`);
+  const notes = [];
+  if (d.drop_pct != null) notes.push(`Price drop vs Lumza snapshot${d.drop_since ? ` ${esc(String(d.drop_since).slice(0, 10))}` : ''} — was ${money(d.was_cents)}`);
+  if (d.below_buybox_pct != null) notes.push(`Lowest offer ${money(it.lowestCents)} is below the Buy Box ${money(it.buyboxCents)} — lowest offer below Buy Box`);
+  return `<div class="card">
+    ${it.imageUrl ? `<img class="pimg" src="${esc(it.imageUrl)}" alt="">` : ''}
+    <h3><a href="#/app/asin/${encodeURIComponent(it.asin)}" style="color:var(--text)">${esc(it.title || it.asin)}</a></h3>
+    <p class="small">${esc(it.brand || '')} · ASIN ${esc(it.asin)}</p>
+    <p class="price">${money(it.priceCents)}${d.was_cents != null ? ` <s class="was-price">${money(d.was_cents)}</s>` : ''}${badges.length ? ` ${badges.join(' ')}` : ''}</p>
+    <div class="stats">
+      <span>Best rank: <b>${it.bestRank != null ? '#' + num(it.bestRank) : '—'}</b>${it.bestRankTitle ? ` (${esc(it.bestRankTitle)})` : ''}</span>
+      <span>Offers: <b>${it.totalOffers != null ? num(it.totalOffers) : '—'}</b></span>
+    </div>
+    ${notes.length ? `<p class="small muted deal-note">${notes.join('<br>')}</p>` : ''}
+    <div style="margin-top:10px">${scoreHtml(it.opportunity)}</div>
+    <p style="margin-top:10px"><a class="btn small" href="#/app/asin/${encodeURIComponent(it.asin)}">Details</a>
+    <button class="btn small ghost" data-save="${esc(it.asin)}">Watch</button></p></div>`;
+}
 function wireSaveButtons(box, itemsByAsin) {
   box.querySelectorAll('[data-save]').forEach((btn) => btn.addEventListener('click', async () => {
     const it = itemsByAsin[btn.getAttribute('data-save')];
@@ -417,7 +445,8 @@ async function researchPage() {
  * category with the same filters, sort and pagination.
  * Index rows carry no fulfillment (FBA/FBM) data — that only exists on
  * an ASIN's detail page — so no fulfillment filter is offered. */
-async function finderPage() {
+async function finderPage(opts) {
+  const startDeals = Boolean(opts && opts.deals);
   view.innerHTML = `<div class="wrap"><h1>Product Finder</h1>
     <p class="small muted" id="dbLine">Loading the product database…</p>
     <div id="catStrip" style="margin:12px 0"></div>
@@ -430,7 +459,7 @@ async function finderPage() {
       <div class="f"><label>Max BSR</label><input id="fMaxBsr" type="number" min="1" step="1" placeholder="any"></div>
       <div class="f"><label>Sort by</label><select id="fSort"><option value="rank">Best rank</option><option value="price-asc">Price: low to high</option><option value="price-desc">Price: high to low</option><option value="newest">Recently updated</option></select></div>
       <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Search database</button></div>
-    </div><p class="small muted">Database results are products Lumza has collected from real Amazon responses. The Opportunity Score on each card is an estimate.</p></form>
+    </div><p class="small muted" id="fNote">Database results are products Lumza has collected from real Amazon responses. The Opportunity Score on each card is an estimate.</p></form>
     <div id="fres" style="margin-top:18px"></div>
     <form id="lf" class="card" style="margin-top:22px"><div class="filters">
       <div class="f grow"><label>Search live on Amazon</label><input name="keyword" placeholder="e.g. silicone kitchen utensils set"></div>
@@ -439,22 +468,134 @@ async function finderPage() {
     <div id="lres" style="margin-top:18px"></div></div>`;
 
   const PAGE_SIZE = 24;
-  const state = { page: 1, category: '' };
+  const state = { page: 1, category: '', deals: startDeals, dealTotal: null, dealFacets: null };
   const $f = (id) => document.getElementById(id);
+  let lastFacets = null;
 
+  /* The categories strip is mode-aware. Normal mode: the FIRST chip is
+   * "🔥 Deals" with the live deal count (from GET /api/finder/deals),
+   * then the usual category chips with product counts. Deals mode:
+   * the strip stays visible but every count is a DEAL count from the
+   * deals response facets — "🔥 All deals" (total) first, then one
+   * chip per category with its qualifying-deal count — plus a way
+   * back to all products. */
   function renderStrip(facets) {
-    const cats = (facets && facets.categories) || [];
-    const chip = (name, count, active) => `<button type="button" class="btn small ${active ? '' : 'ghost'}" data-cat="${esc(name)}" style="margin:0 6px 6px 0">${esc(name || 'All categories')}${count != null ? ` <span class="muted">(${num(count)})</span>` : ''}</button>`;
-    $('#catStrip').innerHTML = cats.length
-      ? `<div class="card"><h3 style="margin-top:0">Categories</h3>${chip('', null, !state.category)}${cats.map((c) => chip(c.category, c.count, state.category === c.category)).join('')}</div>`
-      : '';
-    $('#catStrip').querySelectorAll('[data-cat]').forEach((btn) => btn.addEventListener('click', () => {
+    if (facets) lastFacets = facets;
+    const strip = $('#catStrip');
+    const chip = (name, label, count, active) => `<button type="button" class="btn small ${active ? '' : 'ghost'}" data-cat="${esc(name)}" style="margin:0 6px 6px 0">${label}${count != null ? ` <span class="muted">(${num(count)})</span>` : ''}</button>`;
+    if (state.deals) {
+      const f = state.dealFacets || { total: state.dealTotal || 0, categories: [] };
+      strip.innerHTML = `<div class="card"><h3 style="margin-top:0">🔥 Deals by category</h3>`
+        + chip('', '🔥 All deals', f.total, !state.category)
+        + (f.categories || []).map((c) => chip(c.category, esc(c.category), c.count, state.category === c.category)).join('')
+        + `<button type="button" class="btn small ghost" data-exit-deals="1" style="margin:0 6px 6px 0">← All products</button></div>`;
+    } else {
+      const cats = (lastFacets && lastFacets.categories) || [];
+      const dealsChip = `<button type="button" class="btn small ghost" data-deals="1" style="margin:0 6px 6px 0">🔥 Deals${state.dealTotal != null ? ` <span class="muted">(${num(state.dealTotal)})</span>` : ''}</button>`;
+      strip.innerHTML = (cats.length || state.dealTotal != null)
+        ? `<div class="card"><h3 style="margin-top:0">Categories</h3>${dealsChip}${chip('', 'All categories', null, !state.category)}${cats.map((c) => chip(c.category, esc(c.category), c.count, state.category === c.category)).join('')}</div>`
+        : dealsChip;
+    }
+    strip.querySelectorAll('[data-cat]').forEach((btn) => btn.addEventListener('click', () => {
       state.category = btn.getAttribute('data-cat') || '';
       state.page = 1;
       $f('fCategory').value = state.category;
       loadDb();
-      loadFacets();
+      if (!state.deals) loadFacets();
     }));
+    const dBtn = strip.querySelector('[data-deals]');
+    if (dBtn) dBtn.addEventListener('click', enterDeals);
+    const xBtn = strip.querySelector('[data-exit-deals]');
+    if (xBtn) xBtn.addEventListener('click', exitDeals);
+  }
+  /* Mode UI: deals mode swaps the sort options for the deals sorts
+   * (biggest drop first) and disables the filters the deals endpoint
+   * does not take (brand / price range / BSR), so nothing on screen
+   * pretends to filter when it cannot. */
+  function syncModeUi() {
+    const sortSel = $f('fSort');
+    if (state.deals) {
+      sortSel.innerHTML = '<option value="biggest_drop">Biggest drop</option><option value="price_low">Price: low to high</option><option value="price_high">Price: high to low</option><option value="rank">Best rank</option>';
+      sortSel.value = 'biggest_drop';
+      $f('fNote').textContent = 'Deals are products in the database whose current price is below a price Lumza previously recorded for them, or whose lowest offer undercuts the Buy Box. Lumza holds no list prices, so no discount is ever shown against one.';
+    } else {
+      sortSel.innerHTML = '<option value="rank">Best rank</option><option value="price-asc">Price: low to high</option><option value="price-desc">Price: high to low</option><option value="newest">Recently updated</option>';
+      sortSel.value = 'rank';
+      $f('fNote').textContent = 'Database results are products Lumza has collected from real Amazon responses. The Opportunity Score on each card is an estimate.';
+    }
+    ['fBrand', 'fMinPrice', 'fMaxPrice', 'fMaxBsr'].forEach((id) => { $f(id).disabled = state.deals; });
+  }
+  function enterDeals() {
+    state.deals = true;
+    state.page = 1;
+    state.category = '';
+    $f('fCategory').value = '';
+    syncModeUi();
+    loadDb();
+  }
+  function exitDeals() {
+    state.deals = false;
+    state.page = 1;
+    state.category = '';
+    state.dealFacets = null;
+    syncModeUi();
+    loadFacets();
+    loadDb();
+  }
+  async function loadDealCount() {
+    try {
+      const r = await api('/api/finder/deals?pageSize=1');
+      state.dealTotal = r.facets ? r.facets.total : r.total;
+      if (!state.deals) renderStrip(null);
+    } catch (e) { /* the chip simply shows no count */ }
+  }
+  function renderDealCategorySelect(facets) {
+    const catSel = $f('fCategory');
+    const cats = (facets && facets.categories) || [];
+    catSel.innerHTML = '<option value="">All categories</option>' + cats.map((c) => `<option value="${esc(c.category)}">${esc(c.category)} (${num(c.count)})</option>`).join('');
+    catSel.value = state.category;
+  }
+  async function loadDeals() {
+    const box = $('#fres');
+    box.innerHTML = '<p class="muted">Finding deals…</p>';
+    const params = new URLSearchParams();
+    const q = $f('fQ').value.trim();
+    if (q) params.set('q', q);
+    if (state.category) params.set('category', state.category);
+    params.set('sort', $f('fSort').value);
+    params.set('page', String(state.page));
+    params.set('pageSize', String(PAGE_SIZE));
+    try {
+      const r = await api(`/api/finder/deals?${params.toString()}`);
+      state.dealFacets = r.facets || null;
+      state.dealTotal = r.facets ? r.facets.total : r.total;
+      renderStrip(null);
+      renderDealCategorySelect(r.facets);
+      const totalPages = Math.max(1, r.pages || Math.ceil(r.total / r.pageSize));
+      if (state.page > totalPages) { state.page = totalPages; return loadDeals(); }
+      const from = r.total === 0 ? 0 : (r.page - 1) * r.pageSize + 1;
+      const to = Math.min(r.total, r.page * r.pageSize);
+      const pageBtns = [];
+      for (let p = 1; p <= totalPages; p++) {
+        if (p === 1 || p === totalPages || Math.abs(p - r.page) <= 2) pageBtns.push(p);
+        else if (pageBtns[pageBtns.length - 1] !== '…') pageBtns.push('…');
+      }
+      const pager = r.total > r.pageSize ? `<div style="margin-top:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+        <button type="button" class="btn small ghost" data-page="${r.page - 1}" ${r.page <= 1 ? 'disabled' : ''}>← Prev</button>
+        ${pageBtns.map((p) => p === '…' ? '<span class="muted">…</span>' : `<button type="button" class="btn small ${p === r.page ? '' : 'ghost'}" data-page="${p}">${p}</button>`).join('')}
+        <button type="button" class="btn small ghost" data-page="${r.page + 1}" ${r.page >= totalPages ? 'disabled' : ''}>Next →</button></div>` : '';
+      const byAsin = {};
+      (r.rows || []).forEach((it) => { byAsin[it.asin] = it; });
+      box.innerHTML = r.total === 0
+        ? `<div class="card"><h3>No deals yet</h3><p>No deals found yet in the current index — deals appear when a tracked/ingested price drops or an offer undercuts the Buy Box.</p></div>`
+        : `<p class="small muted">Showing ${num(from)}–${num(to)} of ${num(r.total)} deals${state.category ? ` in “${esc(state.category)}”` : ''} — from the Lumza database (no live call used).</p>
+          <div class="grid" style="margin-top:12px">${r.rows.map(dealCard).join('')}</div>${pager}`;
+      wireSaveButtons(box, byAsin);
+      box.querySelectorAll('[data-page]').forEach((btn) => btn.addEventListener('click', () => {
+        const p = Number(btn.getAttribute('data-page'));
+        if (p >= 1 && p <= totalPages && p !== state.page) { state.page = p; loadDeals(); }
+      }));
+    } catch (err) { box.innerHTML = errBox(err); }
   }
   async function loadFacets() {
     try {
@@ -468,6 +609,7 @@ async function finderPage() {
       catSel.value = state.category;
       renderStrip(facets);
     } catch (e) { /* facets are decorative; the search below still works */ }
+    loadDealCount();
   }
   async function loadStats() {
     try {
@@ -477,6 +619,7 @@ async function finderPage() {
     } catch (e) { $('#dbLine').textContent = ''; return null; }
   }
   async function loadDb() {
+    if (state.deals) return loadDeals();
     const box = $('#fres');
     box.innerHTML = '<p class="muted">Searching the database…</p>';
     const params = new URLSearchParams();
@@ -532,9 +675,9 @@ async function finderPage() {
     } catch (err) { box.innerHTML = errBox(err); }
   }
 
-  $('#ff').addEventListener('submit', (e) => { e.preventDefault(); state.category = $f('fCategory').value; state.page = 1; loadDb(); loadFacets(); });
+  $('#ff').addEventListener('submit', (e) => { e.preventDefault(); state.category = $f('fCategory').value; state.page = 1; loadDb(); if (!state.deals) loadFacets(); });
   ['fBrand', 'fSort'].forEach((id) => $f(id).addEventListener('change', () => { state.page = 1; loadDb(); }));
-  $f('fCategory').addEventListener('change', () => { state.category = $f('fCategory').value; state.page = 1; loadDb(); loadFacets(); });
+  $f('fCategory').addEventListener('change', () => { state.category = $f('fCategory').value; state.page = 1; loadDb(); if (!state.deals) loadFacets(); });
 
   $('#lf').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -549,16 +692,21 @@ async function finderPage() {
       box.innerHTML = `<p class="small muted"><b>Live from Amazon</b> — ${num(r.total)} catalog matches for “${esc(kw)}”, showing ${(r.items || []).length}. These results were also added to the product database. ${callsLine(r.calls)}</p>
         ${(r.items || []).length ? `<div class="grid">${r.items.map(researchCard).join('')}</div>` : '<p>No products found for that keyword.</p>'}`;
       wireSaveButtons(box, byAsin);
-      loadStats(); loadFacets(); state.page = 1; loadDb();
+      loadStats(); if (!state.deals) loadFacets(); state.page = 1; loadDb();
     } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
   });
 
   const total = await loadStats();
-  await loadFacets();
-  if (total === 0) {
-    $('#fres').innerHTML = `<div class="card"><h3>The product database is still empty</h3><p>It fills up from real Amazon data: run a live search below, open any ASIN, and every product seen is collected here for fast browsing later. Nothing is pre-filled or invented.</p></div>`;
-  } else {
+  if (state.deals) {
+    syncModeUi();
     loadDb();
+  } else {
+    await loadFacets();
+    if (total === 0) {
+      $('#fres').innerHTML = `<div class="card"><h3>The product database is still empty</h3><p>It fills up from real Amazon data: run a live search below, open any ASIN, and every product seen is collected here for fast browsing later. Nothing is pre-filled or invented.</p></div>`;
+    } else {
+      loadDb();
+    }
   }
 }
 
@@ -1540,7 +1688,7 @@ function route() {
   if (parts[0] === 'app') {
     if (!me) { location.hash = '#/login'; return; }
     if (parts[1] === 'research') return researchPage();
-    if (parts[1] === 'finder') return finderPage();
+    if (parts[1] === 'finder') return finderPage({ deals: parts[2] === 'deals' });
     if (parts[1] === 'deals') return dealsPage();
     if (parts[1] === 'calculator') return calculatorPage();
     if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
