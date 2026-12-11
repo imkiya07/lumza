@@ -25,7 +25,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
-const { db } = require('./lib/db');
+const { db, DATA_DIR } = require('./lib/db');
 const providersLib = require('./lib/providers');
 const spapi = require('./lib/amazon-spapi');
 const adsApi = require('./lib/amazon-ads');
@@ -34,6 +34,8 @@ const historyLib = require('./lib/history');
 const productLib = require('./lib/product');
 const productsLib = require('./lib/products');
 const plansLib = require('./lib/plans');
+const reportsLib = require('./lib/reports');
+const offersLib = require('./lib/offers');
 
 const PORT = process.env.PORT || 3000;
 
@@ -123,10 +125,36 @@ function saveProviderConfig(next) {
   PROVIDER_CFG = next;
   db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('providers', ?)").run(JSON.stringify(PROVIDER_CFG));
 }
+/* Last connection-test outcome per provider (app_settings key
+ * 'provider_tests'): { ok, at, message }. Written by the admin Test
+ * action; the customer UI uses it to distinguish "credentials saved"
+ * from "connection verified" — a provider only counts as connected
+ * for the PPC shell once a Test has passed. The message stored is the
+ * tester's own readable result (profile names/IDs are not secrets). */
+function loadProviderTests() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key='provider_tests'").get();
+  if (row) {
+    try {
+      const p = JSON.parse(row.value);
+      if (p && typeof p === 'object') return p;
+    } catch (e) { /* fall through */ }
+  }
+  return {};
+}
+let PROVIDER_TESTS = loadProviderTests();
+function recordProviderTest(id, result) {
+  PROVIDER_TESTS = {
+    ...PROVIDER_TESTS,
+    [id]: { ok: Boolean(result && result.ok), at: new Date().toISOString(), message: String((result && (result.message || result.detail)) || '').slice(0, 300) },
+  };
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('provider_tests', ?)").run(JSON.stringify(PROVIDER_TESTS));
+}
 function providerStatusList() {
   return providersLib.PROVIDER_DEFS.map((def) => ({
     id: def.id, name: def.name, kind: def.kind,
     configured: providersLib.isConfigured(def, PROVIDER_CFG[def.id] || {}),
+    testOk: PROVIDER_TESTS[def.id] ? PROVIDER_TESTS[def.id].ok : null,
+    testedAt: PROVIDER_TESTS[def.id] ? PROVIDER_TESTS[def.id].at : null,
   }));
 }
 function providerAdminList() {
@@ -135,6 +163,8 @@ function providerAdminList() {
     return {
       id: def.id, name: def.name, kind: def.kind,
       configured: providersLib.isConfigured(def, cfg),
+      guide: Array.isArray(def.guide) ? def.guide : null,
+      lastTest: PROVIDER_TESTS[def.id] || null,
       fields: def.fields.map((f) => {
         const v = typeof cfg[f.key] === 'string' ? cfg[f.key] : '';
         if (f.type === 'select') {
@@ -333,7 +363,7 @@ app.get('/robots.txt', (req, res) => {
 });
 app.get('/sitemap.xml', (req, res) => {
   const base = publicBase(req);
-  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/calculator', '/#/app/deals'];
+  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/calculator', '/#/app/deals', '/#/app/reports'];
   res.type('application/xml').send(
     '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     urls.map((u) => `  <url><loc>${base}${u}</loc></url>`).join('\n') + '\n</urlset>\n');
@@ -538,6 +568,12 @@ app.get('/api/research/asin/:asin', requireCustomer, async (req, res) => {
     // History snapshot from the live values just fetched (throttled
     // against identical repeats inside lib/history.js).
     historyLib.recordSnapshot(db, asin, mid, historyLib.extractSnapshotValues(mergedItem, pricing, offers));
+    // Offers & Buy Box cache from the SAME live offers response — no
+    // extra Amazon call; /api/research/asin/:asin/offers serves this
+    // as "cached" inside its freshness window.
+    if (offers) {
+      try { offersLib.recordOfferSnapshot(db, asin, mid, offers); } catch (e) { /* offers cache is best-effort */ }
+    }
     // The viewed product also joins the product index (best-effort).
     try {
       productsLib.upsertProducts(db, [productsLib.rowFromProductModel(product)], 'spapi', mid);
@@ -575,6 +611,51 @@ app.get('/api/research/asin/:asin', requireCustomer, async (req, res) => {
       enrichment: { available: providersLib.isConfigured(providersLib.providerDef('brightdata'), PROVIDER_CFG.brightdata || {}) },
       calls: callState(req.user),
     });
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon request failed.' });
+  }
+});
+
+/* ------------------------- Offers & Buy Box ------------------------------ */
+/*
+ * GET /api/research/asin/:asin/offers — the featured (Buy Box) price,
+ * the offer count, the lowest price and the seller offers list for one
+ * ASIN, from the Pricing API's Item Offers response.
+ *
+ * Cache rule (lib/offers.js): a stored snapshot younger than 10
+ * minutes is served as source "cached" with NO Amazon call and NO plan
+ * allowance used. An older/missing snapshot — or ?refresh=1 — makes
+ * one live Item Offers call (cap-checked, recorded), stores it, and
+ * serves it as source "live". A field Amazon did not return is null
+ * and renders as unavailable — never inferred from another price.
+ */
+app.get('/api/research/asin/:asin/offers', requireCustomer, async (req, res) => {
+  const asin = cleanAsin(req.params.asin);
+  if (!asin) return res.status(400).json({ error: 'That does not look like a valid ASIN (10 letters/digits).' });
+  const mid = currentMarketplaceId();
+  const force = req.query.refresh === '1' || req.query.refresh === 'true';
+  const cached = offersLib.latestOfferSnapshot(db, asin, mid);
+  if (cached && !force && offersLib.isFresh(cached)) {
+    return res.json({ ...cached, source: 'cached', calls: callState(req.user) });
+  }
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  if (!checkCap(req, res)) return;
+  try {
+    const offers = await spapi.itemOffers(provider.cfg, asin);
+    offersLib.recordOfferSnapshot(db, asin, mid, offers);
+    recordCall(req.user.id, 'spapi', asin);
+    const fresh = offersLib.latestOfferSnapshot(db, asin, mid);
+    if (!fresh) {
+      // Amazon answered but returned no offer data at all for this
+      // ASIN — an honest empty state, not a fabricated Buy Box.
+      return res.json({
+        asin, marketplaceId: mid, capturedAt: null, source: 'live',
+        buyBox: null, totalOfferCount: null, lowestPriceCents: null, offers: [],
+        calls: callState(req.user),
+      });
+    }
+    res.json({ ...fresh, source: 'live', calls: callState(req.user) });
   } catch (e) {
     res.status(502).json({ error: e.message || 'Amazon request failed.' });
   }
@@ -671,6 +752,80 @@ app.get('/api/products/facets', requireCustomer, (req, res) => {
 });
 app.get('/api/products/stats', requireCustomer, (req, res) => {
   res.json(productsLib.productStats(db));
+});
+
+/* --------------------------- reports & CSV export -------------------------- */
+/*
+ * Downloads built by lib/reports.js from data Lumza actually holds:
+ *   GET  /api/export/finder.csv   — the accumulated product index,
+ *                                   same filters as the Finder.
+ *   GET  /api/export/tracked.csv  — every recorded snapshot for the
+ *                                   customer's tracked ASINs.
+ *   POST /api/export/search.csv   — one LIVE keyword search, exported.
+ *                                   Cap-checked and recorded exactly
+ *                                   like /api/research/keyword.
+ * Every file carries a Source column (live / stored provider /
+ * snapshot); money blanks mean "never returned", never zero.
+ */
+function sendCsv(res, namePrefix, csv) {
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="lumza-${namePrefix}-${stamp}.csv"`);
+  res.send(csv);
+}
+function finderOptsFromQuery(q) {
+  return {
+    q: typeof q.q === 'string' ? q.q.slice(0, 200) : '',
+    brand: typeof q.brand === 'string' ? q.brand.slice(0, 160) : '',
+    category: typeof q.category === 'string' ? q.category.slice(0, 160) : '',
+    minPriceCents: dollarsToCents(q.minPrice),
+    maxPriceCents: dollarsToCents(q.maxPrice),
+    maxRank: intOrNull(q.maxRank),
+    sort: typeof q.sort === 'string' ? q.sort : 'rank',
+  };
+}
+app.get('/api/export/finder.csv', requireCustomer, (req, res) => {
+  sendCsv(res, 'finder', reportsLib.finderCsv(db, finderOptsFromQuery(req.query || {})));
+});
+app.get('/api/export/tracked.csv', requireCustomer, (req, res) => {
+  sendCsv(res, 'tracked-history', reportsLib.trackedCsv(db, req.user.id));
+});
+app.post('/api/export/search.csv', requireCustomer, async (req, res) => {
+  const b = req.body || {};
+  const keyword = String(b.keyword || '').trim().slice(0, 120);
+  if (!keyword) return res.status(400).json({ error: 'Enter a keyword to search.' });
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  if (!checkCap(req, res)) return;
+  const pageSize = Math.min(20, Math.max(1, intOrNull(b.pageSize) || 20));
+  try {
+    const found = await spapi.catalogSearch(provider.cfg, keyword, pageSize);
+    let pricing = {};
+    if (found.items.length) {
+      try {
+        pricing = await spapi.competitivePricing(provider.cfg, found.items.map((i) => i.asin));
+      } catch (e) { pricing = {}; /* catalog results still stand on their own */ }
+    }
+    const items = found.items.map((it) => {
+      const p = pricing[it.asin] || null;
+      return {
+        ...it,
+        priceCents: p ? p.priceCents : null,
+        listingPriceCents: p ? p.listingPriceCents : null,
+        shippingCents: p ? p.shippingCents : null,
+        totalOffers: p ? p.totalOffers : null,
+        bestRank: it.bestRank != null ? it.bestRank : (p ? p.bestRank : null),
+      };
+    });
+    try {
+      const mid = spapi.marketplaceIdOf(provider.cfg);
+      productsLib.upsertProducts(db, items.map((it) => productsLib.rowFromItem(it, it)), 'spapi', mid);
+    } catch (e) { /* index update is best-effort */ }
+    recordCall(req.user.id, 'spapi', keyword);
+    sendCsv(res, 'search', reportsLib.searchResultsCsv(items, keyword));
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon request failed.' });
+  }
 });
 
 /* Bulk ingestion (admin): walk the Catalog Items API's pagination for
@@ -978,6 +1133,34 @@ app.get('/api/admin/stats', requireAdmin, (req, res) => {
     providers: providerStatusList(),
   });
 });
+/* Database status (Admin → Database): REAL counts only — every
+ * number is a COUNT(*) over the live tables or the product index's
+ * own stats; the file size is the local database file (in Turso
+ * replica mode that is the embedded replica's size, labelled as
+ * such). Nothing is estimated. See docs/SCHEMA.md for the schema. */
+app.get('/api/admin/database', requireAdmin, (req, res) => {
+  const count = (t) => {
+    try { return db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n; } catch (e) { return null; }
+  };
+  const tables = {};
+  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions']) {
+    tables[t] = count(t);
+  }
+  let dbFileBytes = null;
+  try { dbFileBytes = fs.statSync(path.join(DATA_DIR, 'lumza.db')).size; } catch (e) { /* file not stat-able in this environment */ }
+  res.json({
+    products: productsLib.productStats(db),
+    snapshots: { priceRank: tables.asin_snapshots, offers: tables.offer_snapshots },
+    tracked: tables.tracked_asins,
+    users: tables.users,
+    watchlist: tables.watchlist,
+    liveCalls: tables.search_calls,
+    tables,
+    dbFileBytes,
+    storage: process.env.TURSO_DATABASE_URL ? 'turso-replica' : 'local-file',
+    generatedAt: new Date().toISOString(),
+  });
+});
 /* Audit trail for admin customer actions (comp grants, plan changes,
  * discounts). Written for every mutation below; an audit failure must
  * never break the action itself, but in practice it is a plain INSERT
@@ -1181,8 +1364,11 @@ app.post('/api/admin/providers/:id/test', requireAdmin, async (req, res) => {
   let provider;
   try { provider = requireProvider(req.params.id); } catch (e) { return res.status(e.status || 503).json({ error: e.message }); }
   try {
-    res.json(await tester(provider.cfg));
+    const result = await tester(provider.cfg);
+    recordProviderTest(req.params.id, result);
+    res.json(result);
   } catch (e) {
+    recordProviderTest(req.params.id, { ok: false, message: e.message || 'Connection test failed.' });
     res.status(502).json({ ok: false, error: e.message || 'Connection test failed.' });
   }
 });
