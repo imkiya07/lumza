@@ -95,6 +95,27 @@ async function api(path, opts) {
   return json;
 }
 function errBox(e) { return `<div class="err">${esc(e.message || e)}</div>`; }
+/* Download a CSV export endpoint as a file. Uses fetch (not a plain
+ * link) so a JSON error body (401 / 402 / 503) surfaces as a readable
+ * message instead of downloading an error page. */
+async function downloadCsv(path, opts, filename) {
+  const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...(opts || {}) });
+  if (!r.ok) {
+    let msg = `Request failed (HTTP ${r.status})`;
+    try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (e) { /* keep default */ }
+    const err = new Error(msg);
+    throw err;
+  }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'lumza-export.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
 function providerConfigured(id) {
   const p = (SITE.providers || []).find((x) => x.id === id);
   return Boolean(p && p.configured);
@@ -118,6 +139,7 @@ const SIDEBAR_GROUPS = [
   ]],
   ['MANAGEMENT', [
     ['#/app/ppc', 'PPC', '🎯'],
+    ['#/app/reports', 'Reports & Export', '📄'],
     ['#/app/billing', 'Billing', '💳'],
     ['#/app/settings', 'Settings', '⚙️'],
   ]],
@@ -487,8 +509,21 @@ async function finderPage() {
       (r.items || []).forEach((it) => { byAsin[it.asin] = it; });
       box.innerHTML = r.total === 0
         ? `<div class="card"><h3>Nothing in the database matches — yet</h3><p>No collected product fits those filters. Loosen a filter, or run a live Amazon search below: every live result is added to the database, so the next browse finds more.</p></div>`
-        : `<p class="small muted">Showing ${num(from)}–${num(to)} of ${num(r.total)} products${state.category ? ` in “${esc(state.category)}”` : ''} — from the Lumza database (no live call used).</p>
-          <div class="grid">${r.items.map(researchCard).join('')}</div>${pager}`;
+        : `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><p class="small muted" style="flex:1;min-width:220px">Showing ${num(from)}–${num(to)} of ${num(r.total)} products${state.category ? ` in “${esc(state.category)}”` : ''} — from the Lumza database (no live call used).</p>
+          <button type="button" class="btn small ghost" id="fExport">⬇ Export these results (CSV)</button></div>
+          <div id="fExportOut"></div>
+          <div class="grid" style="margin-top:12px">${r.items.map(researchCard).join('')}</div>${pager}`;
+      const expBtn = $('#fExport');
+      if (expBtn) expBtn.addEventListener('click', async () => {
+        expBtn.disabled = true;
+        try {
+          const ep = new URLSearchParams(params);
+          ep.delete('page'); ep.delete('pageSize');
+          await downloadCsv(`/api/export/finder.csv${ep.toString() ? `?${ep.toString()}` : ''}`, null, 'lumza-finder.csv');
+          $('#fExportOut').innerHTML = '<div class="ok">CSV downloaded — all matching products, not just this page.</div>';
+        } catch (err) { $('#fExportOut').innerHTML = errBox(err); }
+        expBtn.disabled = false;
+      });
       wireSaveButtons(box, byAsin);
       box.querySelectorAll('[data-page]').forEach((btn) => btn.addEventListener('click', () => {
         const p = Number(btn.getAttribute('data-page'));
@@ -781,9 +816,6 @@ async function asinPage(asin) {
     const r = await api(`/api/research/asin/${encodeURIComponent(asin)}`);
     const p = r.product;
     const a = p.analysis || {};
-    const offersRows = p.offers && p.offers.offers && p.offers.offers.length
-      ? p.offers.offers.slice(0, 10).map((o) => `<tr><td>${esc(o.sellerId || '—')}</td><td>${o.isBuyBoxWinner ? '🏆 Buy Box' : ''}${o.isFulfilledByAmazon ? ' · FBA' : ''}</td><td class="num">${money(o.listingPriceCents)}</td><td class="num">${money(o.shippingCents)}</td></tr>`).join('')
-      : '<tr><td colspan="4" class="muted">No individual offers returned.</td></tr>';
     const dims = p.dimensionsText && p.dimensionsText.package
       ? Object.entries(p.dimensionsText.package).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join(' · ')
       : (p.dimensions ? `${p.dimensions.lengthIn != null ? p.dimensions.lengthIn + ' in' : '—'} × ${p.dimensions.widthIn != null ? p.dimensions.widthIn + ' in' : '—'} × ${p.dimensions.heightIn != null ? p.dimensions.heightIn + ' in' : '—'} · ${p.dimensions.weightLb != null ? p.dimensions.weightLb + ' lb' : '—'}` : '—');
@@ -825,8 +857,37 @@ async function asinPage(asin) {
       <div id="paOut"><p class="small muted">Enter your cost to see net profit, margin, ROI, break-even price and the max cost for a 20% margin.</p></div>
       <p class="small muted">Fees come from Amazon's published fee schedule (2025) and are estimates — your exact fees are in Seller Central. Profit = price − referral − FBA − storage − cost − shipping − prep.</p></div>
     <div class="card" style="margin-top:16px"><h3>Price &amp; rank history</h3><div id="histBox"><p class="muted small">Loading history…</p></div></div>
-    <div class="card" style="margin-top:16px"><h3>Offers</h3>
-      <table class="tbl"><tr><th>Seller</th><th></th><th class="num">Price</th><th class="num">Shipping</th></tr>${offersRows}</table></div>`;
+    <div class="card" style="margin-top:16px"><h3>Offers &amp; Buy Box</h3><div id="offersBox"><p class="muted small">Loading offers…</p></div></div>`;
+    /* Offers & Buy Box: served from the offers cache when a snapshot
+     * younger than 10 minutes exists (labelled "cached"), otherwise
+     * fetched live (labelled "live"). A missing Buy Box price is shown
+     * as unavailable — never inferred from another price. */
+    async function loadOffers(force) {
+      const box = $('#offersBox');
+      if (!box) return;
+      try {
+        const o = await api(`/api/research/asin/${encodeURIComponent(asin)}/offers${force ? '?refresh=1' : ''}`);
+        const srcBadge = o.source === 'live' ? '<span class="badge up">live</span>' : '<span class="badge est">cached</span>';
+        const when = o.capturedAt ? ` · captured ${esc(String(o.capturedAt).slice(0, 16).replace('T', ' '))} UTC` : '';
+        const bb = o.buyBox;
+        const offerRows = (o.offers || []).length
+          ? o.offers.map((of) => `<tr><td>${esc(of.sellerId || '—')}</td><td>${of.isBuyBoxWinner ? '🏆 Buy Box' : ''}${of.isFulfilledByAmazon ? ' · FBA' : ''}</td><td>${esc(of.condition || '—')}</td><td class="num">${money(of.listingPriceCents)}</td><td class="num">${money(of.shippingCents)}</td><td class="num">${money(of.landedPriceCents)}</td></tr>`).join('')
+          : '<tr><td colspan="6" class="muted">Amazon returned no individual seller offers for this ASIN.</td></tr>';
+        box.innerHTML = `<div class="stats">
+            <span>Buy Box price: <b>${bb ? money(bb.landedPriceCents) : 'unavailable'}</b></span>
+            <span>Buy Box seller: <b>${bb && bb.sellerId ? esc(bb.sellerId) : '—'}</b></span>
+            <span>Total offers: <b>${o.totalOfferCount != null ? num(o.totalOfferCount) : '—'}</b></span>
+            <span>Lowest price: <b>${money(o.lowestPriceCents)}</b></span>
+          </div>
+          ${bb ? '' : '<p class="small muted" style="margin-top:8px">Amazon did not return a Buy Box (featured offer) price for this ASIN in the latest response — it is shown as unavailable rather than guessed from the lowest offer.</p>'}
+          <div class="tbl-wrap"><table class="tbl"><tr><th>Seller</th><th></th><th>Condition</th><th class="num">Price</th><th class="num">Shipping</th><th class="num">Landed</th></tr>${offerRows}</table></div>
+          <p class="small muted" style="margin-top:8px">${srcBadge} Source: Amazon Pricing API (Item Offers)${when}. Cached snapshots are reused for up to 10 minutes so repeat views do not burn live calls.
+          <button class="btn small ghost" id="offersRefresh" style="margin-left:8px">Refresh offers (live)</button></p>`;
+        const rb = $('#offersRefresh');
+        if (rb) rb.addEventListener('click', () => { rb.disabled = true; box.querySelector('p.small').insertAdjacentHTML('beforeend', ' · refreshing…'); loadOffers(true); });
+      } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+    }
+    loadOffers(false);
     $('#saveBtn').addEventListener('click', async (e2) => {
       e2.target.disabled = true;
       try {
@@ -914,8 +975,19 @@ async function asinPage(asin) {
 
 /* ---------------------------------- PPC ----------------------------------- */
 async function ppcPage() {
+  const adsProvider = (SITE.providers || []).find((x) => x.id === 'ads') || {};
+  if (!adsProvider.configured) {
+    /* Honest not-connected state: no forms, no placeholder campaigns —
+     * the module lights up only when real Ads credentials are saved
+     * in Admin → Providers (by the account owner) and a Test passes. */
+    view.innerHTML = `<div class="wrap"><h1>PPC — Amazon Ads</h1>
+      <div class="card"><h3>Amazon Ads is not connected yet</h3>
+      <p>The PPC module shows your real Sponsored Products campaigns, reports, wasted spend and winners — but only from your own Amazon Ads account, and it is not connected yet, so there is nothing to show here. No demo or placeholder campaigns are ever displayed.</p>
+      <p style="margin-top:10px">Connection happens once, by the account owner, in <b>Admin → Providers → Amazon Ads API (PPC)</b>: paste the LWA Client ID, Client Secret, Refresh Token and Profile ID there and press <b>Test connection</b> — a step-by-step guide (Seller Central থেকে কীভাবে Ads API app তৈরি করবেন) is on that page. As soon as a Test passes, this page lists your live campaigns.</p></div></div>`;
+    return;
+  }
   view.innerHTML = `<div class="wrap"><h1>PPC — Amazon Ads</h1>
-    ${providerConfigured('ads') ? '' : unavailableBox()}
+    ${adsProvider.testOk === true ? '' : `<div class="notice">Ads credentials are saved, but the connection has not been verified by a successful Test yet. If the calls below fail, ask the account owner to run <b>Test connection</b> in Admin → Providers.</div>`}
     <div class="card"><h3>Campaigns</h3>
       <div class="formrow">
         <label>Profile<select id="profSel"></select></label>
@@ -1074,6 +1146,70 @@ async function trackedPage() {
   } catch (e) { $('#tk').innerHTML = errBox(e); }
 }
 
+/* --------------------------- reports & export ----------------------------- */
+/* CSV downloads of data Lumza actually holds (lib/reports.js on the
+ * server): live search results, tracked-ASIN snapshot history and the
+ * accumulated Finder database. Every file carries a Source column;
+ * blank money cells mean "never returned", never zero. */
+async function reportsPage() {
+  view.innerHTML = `<div class="wrap"><h1>Reports &amp; Export</h1>
+    <p class="small muted">Download CSV files of the data Lumza has really collected. Exports contain stored or freshly fetched values only — nothing is estimated or backfilled, and every file carries a <b>Source</b> column (live / snapshot / the provider the stored row came from).</p>
+    <div class="card"><h3>🔎 Product search results — live</h3>
+      <p class="small muted">Runs one live Amazon keyword search and downloads the results as CSV. Counts as one live call, like a normal research search.</p>
+      <form id="expSearch" class="formrow">
+        <label>Keyword<input name="keyword" required placeholder="kitchen utensils" maxlength="120"></label>
+        <label>&nbsp;<button class="btn small" type="submit">Download CSV</button></label>
+      </form>
+      <div id="expSearchOut"></div></div>
+    <div class="card" style="margin-top:16px"><h3>📈 Tracked ASINs &amp; price history</h3>
+      <p class="small muted">One row per recorded snapshot for every ASIN you track — price, Buy Box, lowest offer, offer count and sales rank at capture time. History starts at the first capture and is never backfilled.</p>
+      <p style="margin-top:10px"><button class="btn small" id="expTracked">Download tracked history CSV</button></p>
+      <div id="expTrackedOut"></div></div>
+    <div class="card" style="margin-top:16px"><h3>🧭 Product Finder database</h3>
+      <p class="small muted">Export the accumulated product database — the same rows the Finder browses. Leave the filters blank to export everything (up to 5,000 rows per file).</p>
+      <form id="expFinder" class="formrow">
+        <label>Search<input name="q" placeholder="Title, brand, category or ASIN"></label>
+        <label>Brand<input name="brand" placeholder="Exact brand"></label>
+        <label>Category<input name="category" placeholder="Exact category"></label>
+        <label>&nbsp;<button class="btn small" type="submit">Download CSV</button></label>
+      </form>
+      <div id="expFinderOut"></div></div>
+  </div>`;
+  $('#expSearch').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kw = e.target.keyword.value.trim();
+    const out = $('#expSearchOut');
+    if (!kw) return;
+    out.innerHTML = '<p class="muted small">Searching Amazon live…</p>';
+    try {
+      await downloadCsv('/api/export/search.csv', { method: 'POST', body: JSON.stringify({ keyword: kw }) }, 'lumza-search.csv');
+      out.innerHTML = '<div class="ok">CSV downloaded — the results were also added to the product database.</div>';
+    } catch (err) { out.innerHTML = errBox(err); }
+  });
+  $('#expTracked').addEventListener('click', async (e) => {
+    const out = $('#expTrackedOut');
+    e.target.disabled = true;
+    try {
+      await downloadCsv('/api/export/tracked.csv', null, 'lumza-tracked-history.csv');
+      out.innerHTML = '<div class="ok">CSV downloaded.</div>';
+    } catch (err) { out.innerHTML = errBox(err); }
+    e.target.disabled = false;
+  });
+  $('#expFinder').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const out = $('#expFinderOut');
+    const params = new URLSearchParams();
+    if (f.q.value.trim()) params.set('q', f.q.value.trim());
+    if (f.brand.value.trim()) params.set('brand', f.brand.value.trim());
+    if (f.category.value.trim()) params.set('category', f.category.value.trim());
+    try {
+      await downloadCsv(`/api/export/finder.csv${params.toString() ? `?${params.toString()}` : ''}`, null, 'lumza-finder.csv');
+      out.innerHTML = '<div class="ok">CSV downloaded.</div>';
+    } catch (err) { out.innerHTML = errBox(err); }
+  });
+}
+
 /* --------------------------- billing & settings ---------------------------- */
 async function billingPage() {
   view.innerHTML = `<div class="wrap"><h1>Billing</h1><div id="bl"><p class="muted">Loading…</p></div></div>`;
@@ -1135,7 +1271,7 @@ async function adminGate() {
 }
 function adminTabs(active) {
   const t = (h, label) => `<a href="#/admin/${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
-  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('site', 'Site')}${t('providers', 'Providers')}${t('settings', 'Settings')}</div>
+  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('site', 'Site')}${t('providers', 'Providers')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
   <p class="small muted">Admin: ${esc(adminMe || '')} · <a href="#" id="adminOut">Log out</a></p>`;
 }
 function wireAdminOut() {
@@ -1307,6 +1443,8 @@ async function adminProvidersPage() {
   try {
     const r = await api('/api/admin/providers');
     $('#ac').innerHTML = r.providers.map((p) => `<div class="card" style="margin-bottom:14px"><h3>${esc(p.name)} — ${p.configured ? '<span class="badge up">connected</span>' : '<span class="badge down">not connected</span>'}</h3>
+      ${p.lastTest ? `<p class="small ${p.lastTest.ok ? '' : 'muted'}" style="margin-bottom:8px">Last test: ${p.lastTest.ok ? '✅ passed' : '❌ failed'} · ${esc(String(p.lastTest.at || '').slice(0, 16).replace('T', ' '))}${p.lastTest.message ? ` — ${esc(p.lastTest.message)}` : ''}</p>` : '<p class="small muted" style="margin-bottom:8px">Last test: not tested yet.</p>'}
+      ${Array.isArray(p.guide) && p.guide.length ? `<div class="notice" style="margin:0 0 12px"><b>কীভাবে connect করবেন (step-by-step):</b><ol style="margin:8px 0 0;padding-left:20px">${p.guide.map((g) => `<li style="margin:4px 0">${esc(g)}</li>`).join('')}</ol></div>` : ''}
       <form data-prov="${esc(p.id)}">
       ${p.fields.map((f) => f.type === 'select'
         ? `<label>${esc(f.label)}</label><select name="${esc(f.key)}">${f.options.map((o) => `<option value="${esc(o)}" ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
@@ -1336,6 +1474,30 @@ async function adminProvidersPage() {
         out.innerHTML = `<div class="${r2.ok ? 'ok' : 'err'}">${esc(r2.message || r2.detail || (r2.ok ? 'Connected.' : 'Test failed.'))}</div>`;
       } catch (err) { out.innerHTML = errBox(err); }
     }));
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
+async function adminDatabasePage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('database')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const r = await api('/api/admin/database');
+    const mb = r.dbFileBytes != null ? `${(r.dbFileBytes / 1048576).toFixed(2)} MB` : '—';
+    const tableRows = Object.entries(r.tables || {}).map(([t, n]) => `<tr><td>${esc(t)}</td><td class="num">${n == null ? '—' : num(n)}</td></tr>`).join('');
+    $('#ac').innerHTML = `<div class="kpis">
+      <div class="kpi"><span>Products in index</span><b>${num(r.products.totalProducts)}</b></div>
+      <div class="kpi"><span>Price/rank snapshots</span><b>${num(r.snapshots.priceRank)}</b></div>
+      <div class="kpi"><span>Offer snapshots</span><b>${num(r.snapshots.offers)}</b></div>
+      <div class="kpi"><span>Tracked ASINs</span><b>${num(r.tracked)}</b></div>
+      <div class="kpi"><span>Customers</span><b>${num(r.users)}</b></div>
+      <div class="kpi"><span>Live calls (all time)</span><b>${num(r.liveCalls)}</b></div>
+      <div class="kpi"><span>DB file size${r.storage === 'turso-replica' ? ' (local replica)' : ''}</span><b>${mb}</b></div>
+      </div>
+      <div class="card"><h3>Products by marketplace</h3>
+      ${r.products.marketplaces.length ? `<table class="tbl"><tr><th>Marketplace</th><th class="num">Products</th></tr>${r.products.marketplaces.map((m) => `<tr><td>${esc(m.marketplaceId)}</td><td class="num">${num(m.count)}</td></tr>`).join('')}</table>` : '<p class="small muted">No products collected yet.</p>'}
+      <p class="small muted" style="margin-top:8px">Sources: ${(r.products.sources || []).map((s) => `${esc(s.source)} ${num(s.count)}`).join(' · ') || '—'} · Last product update: ${esc(r.products.lastIngestAt || '—')}</p></div>
+      <div class="card" style="margin-top:16px"><h3>Rows per table</h3>
+      <div class="tbl-wrap"><table class="tbl"><tr><th>Table</th><th class="num">Rows</th></tr>${tableRows}</table></div>
+      <p class="small muted" style="margin-top:8px">Real counts from the live database, generated ${esc(String(r.generatedAt || '').slice(0, 19).replace('T', ' '))} UTC. Full schema: <span class="mono">docs/SCHEMA.md</span> in the repository.</p></div>`;
   } catch (e) { $('#ac').innerHTML = errBox(e); }
 }
 function adminSettingsPage() {
@@ -1372,7 +1534,7 @@ function route() {
   if (parts[0] === 'admin-reset') return resetPage(parts[1] || '', true);
   if (parts[0] === 'admin') {
     if (!parts[1]) return adminGate();
-    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, site: adminSitePage, providers: adminProvidersPage, settings: adminSettingsPage };
+    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, site: adminSitePage, providers: adminProvidersPage, database: adminDatabasePage, settings: adminSettingsPage };
     return (pages[parts[1]] || adminStatsPage)();
   }
   if (parts[0] === 'app') {
@@ -1383,6 +1545,7 @@ function route() {
     if (parts[1] === 'calculator') return calculatorPage();
     if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
     if (parts[1] === 'ppc') return ppcPage();
+    if (parts[1] === 'reports') return reportsPage();
     if (parts[1] === 'watchlist') return watchlistPage();
     if (parts[1] === 'tracked') return trackedPage();
     if (parts[1] === 'billing') return billingPage();

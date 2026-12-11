@@ -81,6 +81,10 @@ tr.unread td{background:rgba(35,183,242,.06)}
 .filters .f label{margin:0}
 .filters .f.grow{flex:1;min-width:200px}
 .filters input,.filters select{width:100%}
+/* Finder forms sit inside padded cards — the standalone .filters
+ * margin would double the spacing there. */
+form.card .filters{margin:0}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 .checkline{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--muted)}
 .checkline input{width:auto}
 .analytics{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:14px 18px;margin:16px 0}
@@ -96,6 +100,7 @@ table.tbl{width:100%;border-collapse:collapse;font-size:14px}
 table.tbl th,table.tbl td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 table.tbl th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.05em}
 table.tbl td.num,table.tbl th.num{text-align:right}
+.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .score{display:inline-block;font-weight:800;font-size:15px;padding:3px 10px;border-radius:999px;background:#173a5c;color:var(--accent)}
 .score.hi{background:#123a2b;color:#4ed79a}.score.mid{background:#3a2b12;color:#f5c04e}.score.lo{background:#3d1620;color:#ff8f88}
 .factors{font-size:12px;color:var(--muted);margin-top:6px}
