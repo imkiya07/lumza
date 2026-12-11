@@ -36,6 +36,7 @@ const productsLib = require('./lib/products');
 const plansLib = require('./lib/plans');
 const reportsLib = require('./lib/reports');
 const offersLib = require('./lib/offers');
+const dealsLib = require('./lib/deals');
 
 const PORT = process.env.PORT || 3000;
 
@@ -363,7 +364,7 @@ app.get('/robots.txt', (req, res) => {
 });
 app.get('/sitemap.xml', (req, res) => {
   const base = publicBase(req);
-  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/calculator', '/#/app/deals', '/#/app/reports'];
+  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/finder/deals', '/#/app/calculator', '/#/app/deals', '/#/app/reports'];
   res.type('application/xml').send(
     '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     urls.map((u) => `  <url><loc>${base}${u}</loc></url>`).join('\n') + '\n</urlset>\n');
@@ -754,6 +755,32 @@ app.get('/api/products/stats', requireCustomer, (req, res) => {
   res.json(productsLib.productStats(db));
 });
 
+/* Deals over the product index (lib/deals.js): products whose current
+ * price is below a price Lumza previously recorded for them in
+ * asin_snapshots, or whose lowest offer undercuts their Buy Box. No
+ * list price exists anywhere in Lumza, so no discount is ever shown
+ * against one. The response carries per-category DEAL counts
+ * (facets) computed with the same qualification, so the Finder strip
+ * can browse deals category-wise. Browsing costs no live call. */
+app.get('/api/finder/deals', requireCustomer, (req, res) => {
+  const q = req.query || {};
+  const out = dealsLib.searchDeals(db, {
+    q: typeof q.q === 'string' ? q.q.slice(0, 200) : '',
+    category: typeof q.category === 'string' ? q.category.slice(0, 160) : '',
+    marketplaceId: typeof q.marketplace === 'string' ? q.marketplace.slice(0, 40) : '',
+    sort: typeof q.sort === 'string' ? q.sort : 'biggest_drop',
+    page: intOrNull(q.page),
+    pageSize: intOrNull(q.pageSize),
+  });
+  for (const it of out.rows) {
+    it.opportunity = providersLib.opportunityScore({
+      bestRank: it.bestRank, bestRankTitle: it.category,
+      reviewCount: it.reviewCount, totalOffers: it.totalOffers, priceCents: it.priceCents,
+    });
+  }
+  res.json(out);
+});
+
 /* --------------------------- reports & CSV export -------------------------- */
 /*
  * Downloads built by lib/reports.js from data Lumza actually holds:
@@ -860,16 +887,31 @@ app.post('/api/admin/ingest', requireAdmin, async (req, res) => {
         pricing = await spapi.competitivePricing(provider.cfg, page.items.map((x) => x.asin));
       } catch (e) { pricing = {}; /* catalog rows still ingest */ }
     }
+    const pageRows = page.items.map((it) => productsLib.rowFromItem(it, pricing[it.asin] || null));
     try {
-      ingested += productsLib.upsertProducts(
-        db,
-        page.items.map((it) => productsLib.rowFromItem(it, pricing[it.asin] || null)),
-        'spapi',
-        mid
-      );
+      ingested += productsLib.upsertProducts(db, pageRows, 'spapi', mid);
     } catch (e) {
       stoppedReason = `error: ${e.message || 'Database write failed.'}`;
       break;
+    }
+    /* History growth: each ingested product also leaves a snapshot
+     * point (the same recordSnapshot mechanism ASIN views use, with
+     * its identical-repeat throttle intact), so the NEXT ingest can
+     * prove a price drop against today's recorded price — that is
+     * what feeds the Deals view (lib/deals.js). Best-effort and
+     * per-row: a snapshot failure never fails the ingest, and the
+     * throttle keeps repeat pages from flooding the series. */
+    for (const row of pageRows) {
+      try {
+        historyLib.recordSnapshot(db, row.asin, mid, {
+          priceCents: row.priceCents,
+          buyboxCents: row.buyboxCents,
+          lowestCents: row.lowestCents,
+          totalOffers: row.totalOffers,
+          bestRank: row.bestRank,
+          bestRankTitle: null,
+        });
+      } catch (e) { /* snapshot recording is best-effort */ }
     }
     if (!page.nextToken) { stoppedReason = 'complete'; break; }
     pageToken = page.nextToken;
