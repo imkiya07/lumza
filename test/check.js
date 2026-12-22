@@ -671,6 +671,206 @@ async function main() {
       (() => { const info = plansHelper.planInfo({ plan: 'growth', discount_pct: 20 }, { growth: { priceCents: 4900 } }); return info.priceCents === 3920 && info.basePriceCents === 4900 && info.effectivePlan === 'growth'; })() &&
       plansHelper.clampDiscount(150) === 90 && plansHelper.clampDiscount(-3) === 0);
 
+    // ---- discount codes: admin CRUD, redeem grants, caps, rate limit ----
+    const mkCode = (body) => call('admin', 'POST', '/api/admin/discount-codes', body);
+    const w25 = await mkCode({ code: 'WELCOME25', type: 'percent', value: 25 });
+    check('code create: custom percent code, defaults (once per customer, active)',
+      w25.status === 201 && w25.json.code.code === 'WELCOME25' && w25.json.code.type === 'percent' && w25.json.code.value === 25 &&
+      w25.json.code.perUserOnce === true && w25.json.code.active === true && w25.json.code.redemptionCount === 0, w25.json);
+    const w25Id = w25.json.code.id;
+    const dupCode = await mkCode({ code: 'welcome-25', type: 'percent', value: 10 });
+    check('code create: duplicate text (after normalization) → 409', dupCode.status === 409, dupCode.status);
+    const autoCode = await mkCode({ type: 'percent', value: 5 });
+    check('code create: blank code auto-generates a 10-char unambiguous code',
+      autoCode.status === 201 && /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{10}$/.test(autoCode.json.code.code), autoCode.json);
+    const badPct = await mkCode({ type: 'percent', value: 95 });
+    check('code create: percent above 90 rejected', badPct.status === 400, badPct.status);
+    const badType = await mkCode({ type: 'bogus', value: 10 });
+    check('code create: unknown type rejected', badType.status === 400, badType.status);
+    const badPlan = await mkCode({ type: 'free_days', value: 10, planKey: 'free' });
+    check('code create: free-days for the free plan rejected', badPlan.status === 400, badPlan.status);
+    const custCreate = await call('customer', 'POST', '/api/admin/discount-codes', { type: 'percent', value: 10 });
+    check('code create is admin-only', custCreate.status === 401, custCreate.status);
+    await mkCode({ code: 'BETTER50', type: 'percent', value: 50 });
+    await mkCode({ code: 'MAX90', type: 'percent', value: 90 });
+    await mkCode({ code: 'SMALL10', type: 'percent', value: 10 });
+    const fp30 = await mkCode({ code: 'FREEPRO30', type: 'free_days', value: 30, planKey: 'pro' });
+    check('code create: free-days code carries its plan', fp30.status === 201 && fp30.json.code.planKey === 'pro', fp30.json);
+    await mkCode({ code: 'FREEPRO5', type: 'free_days', value: 5, planKey: 'pro' });
+    await mkCode({ code: 'FIXED500', type: 'fixed', value: 500 });
+    await mkCode({ code: 'FIXED100', type: 'fixed', value: 100 });
+    const twoSlots = await mkCode({ code: 'TWOSLOTS', type: 'free_days', value: 7, planKey: 'starter', maxRedemptions: 2, perUserOnce: false });
+    check('code create: max redemptions + repeatable flags stored',
+      twoSlots.status === 201 && twoSlots.json.code.maxRedemptions === 2 && twoSlots.json.code.perUserOnce === false, twoSlots.json);
+    const expSoon = await mkCode({ code: 'EXPIRESOON', type: 'percent', value: 10, expiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString() });
+    const offCode = await mkCode({ code: 'OFFCODE', type: 'percent', value: 10 });
+    const offPatch = await call('admin', 'PATCH', `/api/admin/discount-codes/${offCode.json.code.id}`, { active: false });
+    check('code patch: deactivate works', offPatch.status === 200 && offPatch.json.code.active === false, offPatch.json);
+    const badPatch = await call('admin', 'PATCH', `/api/admin/discount-codes/${w25Id}`, { maxRedemptions: 0 });
+    check('code patch: max redemptions of 0 rejected', badPatch.status === 400, badPatch.status);
+
+    // Percent redeem chain on the main customer (base Starter 1900¢, discount 0).
+    const r1 = await call('customer', 'POST', '/api/billing/redeem', { code: 'welcome-25' });
+    check('redeem: percent code applies (typed lowercase with a hyphen), discount 0 → 25',
+      r1.status === 200 && r1.json.granted.type === 'percent' && r1.json.granted.discountPctAfter === 25 &&
+      r1.json.planInfo.discountPct === 25 && r1.json.planInfo.priceCents === 1425, r1.json);
+    const r2 = await call('customer', 'POST', '/api/billing/redeem', { code: 'WELCOME25' });
+    check('redeem: same code twice (once-only) → already used',
+      r2.status === 400 && /already used/i.test(r2.json.error || ''), r2.json);
+    const r3 = await call('customer', 'POST', '/api/billing/redeem', { code: 'BETTER50' });
+    check('redeem: a better percent code raises the discount to 50', r3.status === 200 && r3.json.granted.discountPctAfter === 50, r3.json);
+    const r4 = await call('customer', 'POST', '/api/billing/redeem', { code: 'MAX90' });
+    check('redeem: discount clamps at 90', r4.status === 200 && r4.json.granted.discountPctAfter === 90, r4.json);
+    const r5 = await call('customer', 'POST', '/api/billing/redeem', { code: 'SMALL10' });
+    check('redeem: a worse percent code is refused (discount never lowered, code not burned)',
+      r5.status === 400 && /equal or better/i.test(r5.json.error || ''), r5.json);
+
+    // Free-days redeem: comp grant through the code, then extension math.
+    const r6 = await call('customer', 'POST', '/api/billing/redeem', { code: 'FREEPRO30' });
+    check('redeem: free-days grants the comp plan (effective Pro, ~30 days)',
+      r6.status === 200 && r6.json.granted.type === 'free_days' && r6.json.granted.plan === 'pro' &&
+      r6.json.planInfo.compActive === true && r6.json.planInfo.effectivePlan === 'pro' &&
+      Date.parse(r6.json.granted.compUntil) > Date.now() + 29 * 24 * 3600 * 1000, r6.json);
+    const r7 = await call('customer', 'POST', '/api/billing/redeem', { code: 'FREEPRO30' });
+    check('redeem: free-days code twice → already used', r7.status === 400 && /already used/i.test(r7.json.error || ''), r7.json);
+    await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp`, { plan: 'pro', days: 10 });
+    const r8 = await call('customer', 'POST', '/api/billing/redeem', { code: 'FREEPRO5' });
+    check('redeem: free-days extends from the current comp end (10d comp + 5d code ≈ 15d)',
+      r8.status === 200 && Date.parse(r8.json.granted.compUntil) > Date.now() + 14 * 24 * 3600 * 1000 &&
+      Date.parse(r8.json.granted.compUntil) < Date.now() + 16 * 24 * 3600 * 1000, r8.json);
+    await call('admin', 'POST', `/api/admin/customers/${mgmtId}/comp/revoke`, {});
+
+    // Fixed redeem: needs a pending plan request; the recorded price drops, floored at 0.
+    const r9 = await call('customer', 'POST', '/api/billing/redeem', { code: 'FIXED500' });
+    check('redeem: fixed code without a pending plan request → clear error',
+      r9.status === 400 && /pending plan request/i.test(r9.json.error || ''), r9.json);
+    const reqGrowth = await call('customer', 'POST', '/api/billing/request-plan', { plan: 'growth' });
+    check('plan request price reflects the 90% discount (4900 → 490)',
+      reqGrowth.status === 200 && reqGrowth.json.finalPriceCents === 490, reqGrowth.json);
+    const r10 = await call('customer', 'POST', '/api/billing/redeem', { code: 'FIXED500' });
+    check('redeem: fixed code applies against the pending price, floored at 0 (500 code, 490 price → 490 applied)',
+      r10.status === 200 && r10.json.granted.appliedCents === 490 && r10.json.granted.newPendingPriceCents === 0 &&
+      r10.json.user.planDiscountCents === 490 && r10.json.user.planRequestPriceCents === 0, r10.json);
+
+    // Second + third customers for cap / error-path checks (separate rate-limit buckets).
+    const signup2 = await call('customer2', 'POST', '/api/auth/signup', { name: 'Caps User', email: 'caps@test.com', password: 'userpass123' });
+    check('second customer signup succeeds', signup2.status === 201, signup2);
+    const signup3 = await call('customer3', 'POST', '/api/auth/signup', { name: 'Err User', email: 'errs@test.com', password: 'userpass123' });
+    check('third customer signup succeeds', signup3.status === 201, signup3);
+    const t1 = await call('customer2', 'POST', '/api/billing/redeem', { code: 'TWOSLOTS' });
+    const t2 = await call('customer2', 'POST', '/api/billing/redeem', { code: 'TWOSLOTS' });
+    check('redeem: repeatable code can be redeemed twice by the same customer (comp extends)',
+      t1.status === 200 && t2.status === 200 && Date.parse(t2.json.granted.compUntil) > Date.parse(t1.json.granted.compUntil), { t1: t1.json, t2: t2.json });
+    const t3 = await call('customer3', 'POST', '/api/billing/redeem', { code: 'TWOSLOTS' });
+    check('redeem: global cap reached → fully redeemed', t3.status === 400 && /fully redeemed/i.test(t3.json.error || ''), t3.json);
+    const t4 = await call('customer3', 'POST', '/api/billing/redeem', { code: 'ZZZZ9999' });
+    check('redeem: unknown code → 404 not found', t4.status === 404 && /not found/i.test(t4.json.error || ''), t4.json);
+    // Expire EXPIRESOON directly in the app DB file (the admin API rightly refuses a past expiry).
+    const appDb = new (require('libsql'))(path.join(dataDir, 'lumza.db'));
+    appDb.prepare("UPDATE discount_codes SET expires_at=? WHERE code='EXPIRESOON'").run(new Date(Date.now() - 3600 * 1000).toISOString());
+    appDb.close();
+    const t5 = await call('customer3', 'POST', '/api/billing/redeem', { code: 'EXPIRESOON' });
+    check('redeem: expired code → clear error', t5.status === 400 && /expired/i.test(t5.json.error || ''), t5.json);
+    const t6 = await call('customer3', 'POST', '/api/billing/redeem', { code: 'OFFCODE' });
+    check('redeem: deactivated code → clear error', t6.status === 400 && /no longer active/i.test(t6.json.error || ''), t6.json);
+    const noAuthRedeem = await call(null, 'POST', '/api/billing/redeem', { code: 'WELCOME25' });
+    check('redeem requires a customer login', noAuthRedeem.status === 401, noAuthRedeem.status);
+
+    // Fixed: full coverage on customer2's own request (Starter at 15% comp? no — discount 0 → 1900).
+    await call('customer2', 'POST', '/api/billing/request-plan', { plan: 'starter' });
+    await mkCode({ code: 'FIXEDBIG', type: 'fixed', value: 99999999 });
+    const f1 = await call('customer2', 'POST', '/api/billing/redeem', { code: 'FIXEDBIG' });
+    check('redeem: oversized fixed code applies only up to the pending price (1900)',
+      f1.status === 200 && f1.json.granted.appliedCents === 1900 && f1.json.granted.newPendingPriceCents === 0, f1.json);
+    const f2 = await call('customer2', 'POST', '/api/billing/redeem', { code: 'FIXED100' });
+    check('redeem: fixed code on a fully covered request → clear error',
+      f2.status === 400 && /fully covered/i.test(f2.json.error || ''), f2.json);
+
+    // Admin views: counts + redemption history.
+    const codeList = await call('admin', 'GET', '/api/admin/discount-codes');
+    const w25Row = (codeList.json.codes || []).find((c) => c.code === 'WELCOME25');
+    const twoRow = (codeList.json.codes || []).find((c) => c.code === 'TWOSLOTS');
+    check('admin code list shows redemption counts',
+      Boolean(w25Row) && w25Row.redemptionCount === 1 && Boolean(twoRow) && twoRow.redemptionCount === 2, codeList.json);
+    const codeHist = await call('admin', 'GET', `/api/admin/discount-codes/${w25Id}/redemptions`);
+    check('admin redemption history: who redeemed, what was granted',
+      codeHist.status === 200 && codeHist.json.redemptions.length === 1 && codeHist.json.redemptions[0].userEmail === 'user@test.com' &&
+      codeHist.json.redemptions[0].granted.type === 'percent' && codeHist.json.redemptions[0].granted.discountPctAfter === 25, codeHist.json);
+    const tempCode = await mkCode({ code: 'TEMPCODE', type: 'percent', value: 5 });
+    const delCode = await call('admin', 'DELETE', `/api/admin/discount-codes/${tempCode.json.code.id}`);
+    const getDeleted = await call('admin', 'GET', `/api/admin/discount-codes/${tempCode.json.code.id}`);
+    check('code delete removes the code', delCode.status === 200 && getDeleted.status === 404, { delCode: delCode.status, getDeleted: getDeleted.status });
+
+    // Rate limit: the main customer has made exactly 10 redeem attempts
+    // above (the limiter counts every attempt, valid or not) — the next
+    // ones are refused before any code logic runs.
+    const rl1 = await call('customer', 'POST', '/api/billing/redeem', { code: 'RATELIMIT99' });
+    const rl2 = await call('customer', 'POST', '/api/billing/redeem', { code: 'RATELIMIT99' });
+    check('redeem rate limit: attempts past 10 per 15 min → 429',
+      rl1.status === 429 && rl2.status === 429, { rl1: rl1.status, rl2: rl2.status });
+
+    // ---- add-admin endpoint (setup stays first-run-only) ----
+    const addAdmin = await call('admin', 'POST', '/api/admin/admins', { email: 'second@test.com', password: 'secondpass123' });
+    check('add-admin: an existing admin can create another admin',
+      addAdmin.status === 201 && addAdmin.json.admin.email === 'second@test.com', addAdmin.json);
+    const dupAdmin = await call('admin', 'POST', '/api/admin/admins', { email: 'second@test.com', password: 'secondpass123' });
+    check('add-admin: duplicate email → 409', dupAdmin.status === 409, dupAdmin.status);
+    const badAdminEmail = await call('admin', 'POST', '/api/admin/admins', { email: 'nope', password: 'secondpass123' });
+    check('add-admin: invalid email → 400', badAdminEmail.status === 400, badAdminEmail.status);
+    const shortAdminPw = await call('admin', 'POST', '/api/admin/admins', { email: 'third@test.com', password: 'short' });
+    check('add-admin: short password → 400', shortAdminPw.status === 400, shortAdminPw.status);
+    const custAddAdmin = await call('customer', 'POST', '/api/admin/admins', { email: 'x@test.com', password: 'secondpass123' });
+    check('add-admin is admin-only', custAddAdmin.status === 401, custAddAdmin.status);
+    const secondLogin = await call('admin2', 'POST', '/api/admin/login', { email: 'second@test.com', password: 'secondpass123' });
+    check('the new admin can log in', secondLogin.status === 200 && secondLogin.json.email === 'second@test.com', secondLogin.json);
+    const adminList = await call('admin', 'GET', '/api/admin/admins');
+    check('admin list shows both admins (no password hashes)',
+      adminList.status === 200 && adminList.json.admins.length === 2 && !JSON.stringify(adminList.json).includes('password'), adminList.json);
+    const setupAgain = await call(null, 'POST', '/api/admin/setup', { email: 'third@test.com', password: 'thirdpass123' });
+    check('setup stays blocked once admins exist', setupAgain.status === 403, setupAgain.status);
+
+    // ---- codes helper, pure ----
+    const codesHelper = require('../lib/codes');
+    check('helper: code normalization strips spaces/hyphens and uppercases',
+      codesHelper.normalizeCode(' ab-cd 25 ') === 'ABCD25' && codesHelper.normalizeCode('') === '');
+    check('helper: generated codes are 10 chars from the unambiguous alphabet',
+      codesHelper.generateCode(() => 0) === 'AAAAAAAAAA' && codesHelper.generateCode(() => 0.999999) === '9999999999' &&
+      /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{10}$/.test(codesHelper.generateCode()));
+    const PLANS_FOR_CODES = { free: {}, starter: {}, growth: {}, pro: {} };
+    check('helper: code input validation (bounds, plan rules)',
+      Boolean(codesHelper.validateCodeInput({ type: 'percent', value: 0 }, PLANS_FOR_CODES).error) &&
+      Boolean(codesHelper.validateCodeInput({ type: 'percent', value: 91 }, PLANS_FOR_CODES).error) &&
+      Boolean(codesHelper.validateCodeInput({ type: 'fixed', value: 0 }, PLANS_FOR_CODES).error) &&
+      Boolean(codesHelper.validateCodeInput({ type: 'free_days', value: 10 }, PLANS_FOR_CODES).error) &&
+      Boolean(codesHelper.validateCodeInput({ type: 'free_days', value: 10, planKey: 'free' }, PLANS_FOR_CODES).error) &&
+      Boolean(codesHelper.validateCodeInput({ type: 'percent', value: 10, maxRedemptions: 0 }, PLANS_FOR_CODES).error) &&
+      codesHelper.validateCodeInput({ type: 'free_days', value: 30, planKey: 'pro' }, PLANS_FOR_CODES).value.planKey === 'pro');
+    const NOWX = Date.now();
+    check('helper: redeem decision — not found / inactive / expired / capped / already used',
+      codesHelper.redeemDecision(null, {}, 0, false, NOWX).error === 'Code not found.' &&
+      /no longer active/.test(codesHelper.redeemDecision({ active: 0, type: 'percent', value: 10 }, {}, 0, false, NOWX).error) &&
+      /expired/.test(codesHelper.redeemDecision({ active: 1, type: 'percent', value: 10, expires_at: new Date(NOWX - 1000).toISOString() }, {}, 0, false, NOWX).error) &&
+      /fully redeemed/.test(codesHelper.redeemDecision({ active: 1, type: 'percent', value: 10, max_redemptions: 2 }, {}, 2, false, NOWX).error) &&
+      /already used/.test(codesHelper.redeemDecision({ active: 1, type: 'percent', value: 10, per_user_once: 1 }, { discount_pct: 0 }, 0, true, NOWX).error) &&
+      codesHelper.redeemDecision({ active: 1, type: 'percent', value: 10, per_user_once: 0 }, { discount_pct: 0 }, 0, true, NOWX).ok === true);
+    check('helper: percent grant clamps at 90 and never lowers',
+      codesHelper.percentGrant({ id: 1, discount_pct: 20 }, { value: 95 }).granted.discountPctAfter === 90 &&
+      codesHelper.percentGrant({ id: 1, discount_pct: 50 }, { value: 30 }).granted.discountPctAfter === 50);
+    check('helper: fixed grant floors the pending price at 0',
+      (() => { const g = codesHelper.fixedGrant({ id: 1, plan_requested: 'growth', plan_request_price_cents: 490, plan_discount_cents: 0 }, { value: 500 }); return g.granted.appliedCents === 490 && g.granted.newPendingPriceCents === 0; })());
+    check('helper: free-days grant extends a live same-plan comp, restarts otherwise',
+      (() => {
+        const future = new Date(NOWX + 10 * 24 * 3600 * 1000).toISOString();
+        const ext = codesHelper.freeDaysGrant({ id: 1, comp_plan: 'pro', comp_until: future }, { value: 5, plan_key: 'pro' }, NOWX);
+        const fresh = codesHelper.freeDaysGrant({ id: 1, comp_plan: 'growth', comp_until: future }, { value: 5, plan_key: 'pro' }, NOWX);
+        return Date.parse(ext.granted.compUntil) === Date.parse(future) + 5 * 24 * 3600 * 1000 &&
+          Date.parse(fresh.granted.compUntil) === NOWX + 5 * 24 * 3600 * 1000;
+      })());
+    check('helper: rate limiter trips after the cap and recovers after the window',
+      (() => { const lim = codesHelper.createRateLimiter({ max: 3, windowMs: 1000 }); const t0 = 1000000;
+        return lim.hit('k', t0) === false && lim.hit('k', t0 + 100) === false && lim.hit('k', t0 + 200) === false &&
+          lim.hit('k', t0 + 300) === true && lim.hit('k', t0 + 2000) === false; })());
+
     // Password reset round-trip (token exposed only because the test env sets EXPOSE_RESET_TOKEN=1).
     const forgot = await call(null, 'POST', '/api/auth/forgot', { email: 'user@test.com' });
     check('forgot returns a dev reset token in test env', Boolean(forgot.json.devResetToken));

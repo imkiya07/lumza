@@ -34,6 +34,7 @@ const historyLib = require('./lib/history');
 const productLib = require('./lib/product');
 const productsLib = require('./lib/products');
 const plansLib = require('./lib/plans');
+const codesLib = require('./lib/codes');
 const reportsLib = require('./lib/reports');
 const offersLib = require('./lib/offers');
 const dealsLib = require('./lib/deals');
@@ -255,6 +256,8 @@ function publicUser(u) {
     id: u.id, email: u.email, name: u.name, plan: u.plan, planStatus: u.plan_status,
     planExpiresAt: u.plan_expires_at,
     planRequested: u.plan_requested, createdAt: u.created_at,
+    planRequestPriceCents: u.plan_request_price_cents,
+    planDiscountCents: u.plan_discount_cents || 0,
     effectivePlan: info.effectivePlan,
     compPlan: info.compPlan, compUntil: info.compUntil, compActive: info.compActive,
     discountPct: info.discountPct,
@@ -1099,9 +1102,32 @@ app.post('/api/billing/request-plan', requireCustomer, (req, res) => {
   // price too, so the amount the admin charges matches the discount.
   const pct = plansLib.clampDiscount(req.user.discount_pct);
   const finalPriceCents = Math.round(PLANS[planKey].priceCents * (100 - pct) / 100);
-  db.prepare(`UPDATE users SET plan_requested=?, plan_request_price_cents=?, plan_requested_at=datetime('now') WHERE id=?`)
+  // A fresh request replaces the old one, so any fixed-code discount
+  // recorded against the previous request resets with it.
+  db.prepare(`UPDATE users SET plan_requested=?, plan_request_price_cents=?, plan_discount_cents=0, plan_requested_at=datetime('now') WHERE id=?`)
     .run(planKey, finalPriceCents, req.user.id);
   res.json({ ok: true, plan: planKey, finalPriceCents });
+});
+
+/* Redeem a discount code (lib/codes.js owns the rules + grant math).
+ * Rate-limited per customer + IP: codes are short, so guessing must be
+ * expensive — 10 attempts per 15 minutes, then 429. The limiter counts
+ * every attempt (valid or not), which is the point. */
+const redeemLimiter = codesLib.createRateLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+app.post('/api/billing/redeem', requireCustomer, (req, res) => {
+  const ip = req.ip || (req.connection && req.connection.remoteAddress) || '';
+  if (redeemLimiter.hit(`${req.user.id}|${ip}`)) {
+    return res.status(429).json({ error: 'Too many code attempts. Please wait a few minutes and try again.' });
+  }
+  const codeText = codesLib.normalizeCode(req.body && req.body.code);
+  if (!codeText) return res.status(400).json({ error: 'Enter a discount code.' });
+  try {
+    const r = codesLib.redeem(db, codeText, req.user.id);
+    const fresh = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+    res.json({ ok: true, granted: r.granted, code: { code: r.code.code, type: r.code.type }, user: publicUser(fresh), planInfo: plansLib.planInfo(fresh, PLANS) });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.status ? e.message : 'Something went wrong redeeming that code. Please try again.' });
+  }
 });
 
 /* ---------------------------------- admin ---------------------------------- */
@@ -1163,6 +1189,28 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
   db.prepare('UPDATE admins SET password_hash=? WHERE id=?').run(bcrypt.hashSync(next, 10), req.admin.id);
   res.json({ ok: true });
 });
+/* Add another admin (the /api/admin/setup route stays first-run-only;
+ * this is the authenticated path for additional admins). Same email +
+ * password rules and the same bcrypt hashing as setup. Audited in
+ * admin_actions with target_user_id 0 (not a customer action). */
+app.post('/api/admin/admins', requireAdmin, (req, res) => {
+  const email = cleanEmail(req.body && req.body.email);
+  const password = req.body && req.body.password;
+  if (!isEmail(email)) return res.status(400).json({ error: 'Please enter a valid email address.' });
+  if (typeof password !== 'string' || password.length < 10 || password.length > 72) {
+    return res.status(400).json({ error: 'Admin password must be 10–72 characters.' });
+  }
+  if (db.prepare('SELECT id FROM admins WHERE email=?').get(email)) {
+    return res.status(409).json({ error: 'An admin with that email already exists.' });
+  }
+  const info = db.prepare('INSERT INTO admins (email, password_hash) VALUES (?,?)').run(email, bcrypt.hashSync(password, 10));
+  logAdminAction(req, 0, 'admin_create', { email });
+  res.status(201).json({ ok: true, admin: { id: info.lastInsertRowid, email } });
+});
+app.get('/api/admin/admins', requireAdmin, (req, res) => {
+  const rows = db.prepare('SELECT id, email, created_at FROM admins ORDER BY id').all();
+  res.json({ admins: rows.map((a) => ({ id: a.id, email: a.email, createdAt: a.created_at })) });
+});
 app.get('/api/admin/stats', requireAdmin, (req, res) => {
   const users = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
   const paidUsers = db.prepare("SELECT COUNT(*) AS n FROM users WHERE plan<>'free' AND plan_status='active'").get().n;
@@ -1185,7 +1233,7 @@ app.get('/api/admin/database', requireAdmin, (req, res) => {
     try { return db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n; } catch (e) { return null; }
   };
   const tables = {};
-  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions']) {
+  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions', 'discount_codes', 'code_redemptions']) {
     tables[t] = count(t);
   }
   let dbFileBytes = null;
@@ -1220,6 +1268,7 @@ function adminCustomerRow(u) {
     id: u.id, email: u.email, name: u.name, plan: u.plan, planStatus: u.plan_status,
     status: u.status, planExpiresAt: u.plan_expires_at,
     planRequested: u.plan_requested, planRequestPriceCents: u.plan_request_price_cents,
+    planDiscountCents: u.plan_discount_cents || 0,
     adminNote: u.admin_note, createdAt: u.created_at,
     callsThisMonth: callsThisMonth(u.id), watchlistCount: watchlistCount(u.id),
     basePlan: info.basePlan, effectivePlan: info.effectivePlan,
@@ -1334,10 +1383,73 @@ app.delete('/api/admin/customers/:id', requireAdmin, (req, res) => {
   db.prepare('DELETE FROM watchlist WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM tracked_asins WHERE user_id=?').run(id);
   db.prepare('DELETE FROM search_calls WHERE owner_id=?').run(id);
+  db.prepare('DELETE FROM code_redemptions WHERE user_id=?').run(id);
   db.prepare("DELETE FROM sessions WHERE kind='customer' AND account_id=?").run(id);
   const info = db.prepare('DELETE FROM users WHERE id=?').run(id);
   if (!info.changes) return res.status(404).json({ error: 'Customer not found.' });
   res.json({ ok: true });
+});
+
+/* --------------------------- discount codes ------------------------------ */
+/* Admin-issued promo codes (lib/codes.js owns the schema, validation
+ * and grant math). Mutations are audited in admin_actions with
+ * target_user_id 0 — they are not customer actions. */
+app.post('/api/admin/discount-codes', requireAdmin, (req, res) => {
+  const v = codesLib.validateCodeInput(req.body || {}, PLANS);
+  if (v.error) return res.status(400).json({ error: v.error });
+  let codeText = v.value.code;
+  if (!codeText) {
+    // Auto-generate, retrying on the (astronomically unlikely) collision.
+    for (let i = 0; i < 5 && !codeText; i++) {
+      const candidate = codesLib.generateCode();
+      if (!db.prepare('SELECT id FROM discount_codes WHERE code=?').get(candidate)) codeText = candidate;
+    }
+    if (!codeText) return res.status(500).json({ error: 'Could not generate a unique code. Please try again.' });
+  } else if (db.prepare('SELECT id FROM discount_codes WHERE code=?').get(codeText)) {
+    return res.status(409).json({ error: 'A code with that text already exists.' });
+  }
+  const info = db.prepare(`INSERT INTO discount_codes (code, type, value, plan_key, max_redemptions, per_user_once, expires_at, active, created_by)
+    VALUES (?,?,?,?,?,?,?,?,?)`)
+    .run(codeText, v.value.type, v.value.value, v.value.planKey, v.value.maxRedemptions, v.value.perUserOnce, v.value.expiresAt, 1, req.admin.email);
+  logAdminAction(req, 0, 'code_create', { codeId: info.lastInsertRowid, code: codeText, type: v.value.type, value: v.value.value, planKey: v.value.planKey });
+  res.status(201).json({ code: codesLib.getCode(db, info.lastInsertRowid) });
+});
+app.get('/api/admin/discount-codes', requireAdmin, (req, res) => {
+  res.json({ codes: codesLib.listCodes(db) });
+});
+app.get('/api/admin/discount-codes/:id', requireAdmin, (req, res) => {
+  const c = codesLib.getCode(db, req.params.id);
+  if (!c) return res.status(404).json({ error: 'Code not found.' });
+  res.json({ code: c });
+});
+app.patch('/api/admin/discount-codes/:id', requireAdmin, (req, res) => {
+  const row = db.prepare('SELECT * FROM discount_codes WHERE id=?').get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Code not found.' });
+  const v = codesLib.validateCodePatch(req.body || {});
+  if (v.error) return res.status(400).json({ error: v.error });
+  const sets = [];
+  const args = [];
+  if ('active' in v.value) { sets.push('active=?'); args.push(v.value.active); }
+  if ('maxRedemptions' in v.value) { sets.push('max_redemptions=?'); args.push(v.value.maxRedemptions); }
+  if ('expiresAt' in v.value) { sets.push('expires_at=?'); args.push(v.value.expiresAt); }
+  sets.push("updated_at=datetime('now')");
+  args.push(row.id);
+  db.prepare(`UPDATE discount_codes SET ${sets.join(', ')} WHERE id=?`).run(...args);
+  logAdminAction(req, 0, 'code_update', { codeId: row.id, code: row.code, changes: v.value });
+  res.json({ code: codesLib.getCode(db, row.id) });
+});
+app.delete('/api/admin/discount-codes/:id', requireAdmin, (req, res) => {
+  const row = db.prepare('SELECT * FROM discount_codes WHERE id=?').get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Code not found.' });
+  db.prepare('DELETE FROM code_redemptions WHERE code_id=?').run(row.id);
+  db.prepare('DELETE FROM discount_codes WHERE id=?').run(row.id);
+  logAdminAction(req, 0, 'code_delete', { codeId: row.id, code: row.code });
+  res.json({ ok: true });
+});
+app.get('/api/admin/discount-codes/:id/redemptions', requireAdmin, (req, res) => {
+  const c = codesLib.getCode(db, req.params.id);
+  if (!c) return res.status(404).json({ error: 'Code not found.' });
+  res.json({ code: c, redemptions: codesLib.listRedemptions(db, c.id) });
 });
 app.get('/api/admin/plans', requireAdmin, (req, res) => res.json({ plans: PLANS }));
 app.put('/api/admin/plans', requireAdmin, (req, res) => {

@@ -47,6 +47,7 @@ Timestamps are SQLite `datetime('now')` UTC strings
 | `comp_plan` | TEXT | complimentary plan key (added by guarded ALTER, `lib/plans.js`) |
 | `comp_until` | TEXT | ISO instant the comp ends; NULL = open-ended |
 | `discount_pct` | INTEGER NOT NULL DEFAULT 0 | per-customer discount, 0–90 |
+| `plan_discount_cents` | INTEGER NOT NULL DEFAULT 0 | fixed-code cents applied to the pending plan request (added by guarded ALTER, `lib/codes.js`); reset on a new plan request |
 | `created_at` | TEXT NOT NULL DEFAULT now | |
 
 Indexes: `idx_users_created (created_at)` — admin customer list order.
@@ -54,7 +55,10 @@ Effective-plan rule (comp wins while active) lives in `lib/plans.js`.
 
 ### `admins` — admin accounts
 `id` INTEGER PK · `email` TEXT UNIQUE NOT NULL · `password_hash` TEXT
-NOT NULL (bcrypt) · `created_at`.
+NOT NULL (bcrypt) · `created_at`. The first admin is created by
+`POST /api/admin/setup` (blocked once any admin exists); additional
+admins are created by an authenticated admin via
+`POST /api/admin/admins`.
 
 ### `sessions` — login sessions (customer + admin)
 `token` TEXT PK · `kind` TEXT NOT NULL (`customer` | `admin`) ·
@@ -73,9 +77,31 @@ Indexes: `idx_resets_hash (token_hash)`, `idx_resets_account (kind, account_id)`
 ### `admin_actions` — admin audit trail (`lib/plans.js`)
 `id` INTEGER PK · `admin_email` TEXT NOT NULL DEFAULT '' ·
 `target_user_id` INTEGER NOT NULL · `action` TEXT NOT NULL
-(`plan_change` | `comp_grant` | `comp_revoke` | `discount_set`) ·
+(`plan_change` | `comp_grant` | `comp_revoke` | `discount_set` |
+`code_create` | `code_update` | `code_delete` | `admin_create` —
+the last four use `target_user_id` 0: they are not customer actions) ·
 `detail` TEXT NOT NULL DEFAULT '' (JSON) · `created_at`.
 Index: `idx_admin_actions_target (target_user_id, created_at)`.
+
+### `discount_codes` / `code_redemptions` — promo codes (`lib/codes.js`)
+`discount_codes`: `id` INTEGER PK · `code` TEXT UNIQUE NOT NULL
+(normalized uppercase) · `type` TEXT NOT NULL (`percent` | `fixed` |
+`free_days`) · `value` INTEGER NOT NULL (percent 1–90 · cents · days
+1–3650) · `plan_key` TEXT (free_days only) · `max_redemptions` INTEGER
+(NULL = unlimited) · `per_user_once` INTEGER NOT NULL DEFAULT 1 ·
+`expires_at` TEXT (ISO; NULL = never) · `active` INTEGER NOT NULL
+DEFAULT 1 · `created_by` TEXT · `created_at` · `updated_at`.
+`code_redemptions`: `id` INTEGER PK · `code_id` INTEGER NOT NULL →
+`discount_codes.id` · `user_id` INTEGER NOT NULL → `users.id` ·
+`granted` TEXT NOT NULL DEFAULT '' (JSON: exactly what the redeem
+granted) · `once_key` TEXT (`'<code_id>:<user_id>'` for once-only
+codes, else NULL) · `created_at`. Indexes:
+`idx_redemptions_code (code_id, created_at)`,
+`idx_redemptions_user (user_id, created_at)`, UNIQUE
+`idx_redemptions_once_key (once_key)` — NULLs never collide, so the
+unique index enforces once-per-customer only where `once_key` is set.
+A redeem writes the redemption row and the grant (comp columns /
+`discount_pct` / pending-request price) in one `db.batch()`.
 
 ### `app_settings` — key/value configuration
 `key` TEXT PK · `value` TEXT NOT NULL (JSON). Keys in use:
@@ -185,8 +211,8 @@ Foreign keys are declared where the model implies them
 `watchlist.owner_id` → `users.id`) and uniqueness is enforced by the
 UNIQUE constraints listed above. SQLite foreign-key *enforcement* is
 not switched on; cascading is explicit in code instead — deleting a
-customer deletes their watchlist, tracked ASINs, search calls and
-sessions first (`DELETE /api/admin/customers/:id`). Snapshot tables
+customer deletes their watchlist, tracked ASINs, search calls, code
+redemptions and sessions first (`DELETE /api/admin/customers/:id`). Snapshot tables
 (`asin_snapshots`, `offer_snapshots`) deliberately have **no** user
 FK: they are marketplace facts that outlive any one customer's
 tracking (untracking keeps history).

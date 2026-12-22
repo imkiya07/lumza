@@ -1368,7 +1368,12 @@ async function billingPage() {
       ${o.planInfo && o.planInfo.compActive ? `<p class="small" style="margin-top:8px"><b>${esc(o.plan.name)} — complimentary (free)${o.planInfo.compUntil ? ` until ${esc(String(o.planInfo.compUntil).slice(0, 10))}` : ''}</b>, granted by our team. Your underlying plan is ${esc(planNameOf(o.planInfo.basePlan))}.</p>` : ''}
       ${o.planInfo && o.planInfo.discountPct > 0 ? `<p class="small" style="margin-top:8px">Your price: <b>${money(o.planInfo.basePriceCents)} → ${money(o.planInfo.priceCents)}/mo</b> with your ${num(o.planInfo.discountPct)}% discount.</p>` : ''}
       ${o.user.planRequested ? `<p class="small" style="margin-top:8px">You have a pending request for the <b>${esc(o.user.planRequested)}</b> plan — it will be activated once payment is arranged.</p>` : ''}
-      </div><h2 style="margin-top:24px">Upgrade</h2>
+      ${o.user.planRequested && o.user.planDiscountCents > 0 ? `<p class="small" style="margin-top:8px">Discount code applied to this request: <b>−${money(o.user.planDiscountCents)}</b> — the amount to arrange is <b>${money(o.user.planRequestPriceCents)}</b>.</p>` : ''}
+      </div>
+      <div class="card" style="margin-top:16px"><h3>Have a discount code?</h3>
+      <form id="redeemForm" class="rowflex"><input name="code" placeholder="Enter code" style="flex:1;text-transform:uppercase" autocomplete="off" maxlength="32"><button class="btn small" type="submit">Apply code</button></form>
+      <div id="redeemOut"></div></div>
+      <h2 style="margin-top:24px">Upgrade</h2>
       <div class="grid">${Object.entries(PLANS).filter(([k]) => k !== 'free').map(([k, p]) => `<div class="card"><h3>${esc(p.name)}</h3>
         <p class="price">${money(p.priceCents)}<span class="small muted">/mo</span></p>
         <p>${num(p.liveCallsPerMonth)} live calls / month · Watchlist ${num(p.watchlistLimit)}</p>
@@ -1379,6 +1384,16 @@ async function billingPage() {
       try { await api('/api/billing/request-plan', { method: 'POST', body: JSON.stringify({ plan: btn.getAttribute('data-req') }) }); alert('Request sent — your plan will be activated once payment is arranged.'); billingPage(); }
       catch (e) { alert(e.message); btn.disabled = false; }
     }));
+    const rf = $('#redeemForm');
+    if (rf) rf.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const out = $('#redeemOut');
+      try {
+        const r = await api('/api/billing/redeem', { method: 'POST', body: JSON.stringify({ code: rf.code.value }) });
+        out.innerHTML = `<div class="ok">Code applied — ${esc(grantedText(r.granted))}. Refreshing…</div>`;
+        setTimeout(() => billingPage(), 900);
+      } catch (err) { out.innerHTML = errBox(err); }
+    });
   } catch (e) { $('#bl').innerHTML = errBox(e); }
 }
 function settingsPage() {
@@ -1419,7 +1434,7 @@ async function adminGate() {
 }
 function adminTabs(active) {
   const t = (h, label) => `<a href="#/admin/${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
-  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('site', 'Site')}${t('providers', 'Providers')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
+  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('discounts', 'Discounts')}${t('site', 'Site')}${t('providers', 'Providers')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
   <p class="small muted">Admin: ${esc(adminMe || '')} · <a href="#" id="adminOut">Log out</a></p>`;
 }
 function wireAdminOut() {
@@ -1560,6 +1575,96 @@ async function adminPlansPage() {
     });
   } catch (e) { $('#ac').innerHTML = errBox(e); }
 }
+function codeValueText(c) {
+  if (c.type === 'percent') return `${num(c.value)}% off`;
+  if (c.type === 'fixed') return `${money(c.value)} off a plan request`;
+  return `${num(c.value)} free days of ${esc(planNameOf(c.planKey))}`;
+}
+function grantedText(g) {
+  if (!g || !g.type) return '';
+  if (g.type === 'percent') return `${num(g.pct)}% discount (now ${num(g.discountPctAfter)}% off)`;
+  if (g.type === 'fixed') return `${money(g.appliedCents)} off the ${esc(g.pendingPlan || '')} request`;
+  if (g.type === 'free_days') return `${num(g.days)} free days of ${esc(planNameOf(g.plan))} (until ${esc(String(g.compUntil || '').slice(0, 10))})`;
+  return '';
+}
+async function adminDiscountsPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('discounts')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  const load = async () => {
+    try {
+      const r = await api('/api/admin/discount-codes');
+      $('#ac').innerHTML = `<div class="card" style="margin-bottom:14px"><h3 style="margin-top:0">Create a discount code</h3>
+        <form id="dcf"><div class="formrow">
+          <label>Code (blank = auto-generate)<input name="code" maxlength="32" placeholder="e.g. WELCOME25" style="text-transform:uppercase"></label>
+          <label>Type<select name="type" id="dcType">
+            <option value="percent">Percent off</option>
+            <option value="fixed">Fixed amount off</option>
+            <option value="free_days">Free plan days</option>
+          </select></label>
+          <label>Value (% · cents · days)<input name="value" type="number" min="1" required></label>
+          <label id="dcPlanWrap" style="display:none">Plan (free days)<select name="planKey">${Object.entries(PLANS).filter(([k]) => k !== 'free').map(([k, p]) => `<option value="${k}">${esc(p.name)}</option>`).join('')}</select></label>
+        </div>
+        <div class="formrow">
+          <label>Max redemptions (blank = unlimited)<input name="maxRedemptions" type="number" min="1"></label>
+          <label>Expires (blank = never)<input name="expiresAt" type="date"></label>
+          <label class="checkline"><input type="checkbox" name="perUserOnce" checked style="width:auto"> Once per customer</label>
+          <label>&nbsp;<button class="btn small" type="submit">Create code</button></label>
+        </div><div id="dcOut"></div></form></div>
+        ${r.codes.length ? `<table class="tbl"><tr><th>Code</th><th>Discount</th><th class="num">Redeemed</th><th>Expires</th><th>Status</th><th></th></tr>
+          ${r.codes.map((c) => `<tr><td class="mono">${esc(c.code)}</td><td>${codeValueText(c)}${c.perUserOnce ? '' : ' <span class="small muted">(repeatable)</span>'}</td>
+            <td class="num">${num(c.redemptionCount)}${c.maxRedemptions != null ? ` / ${num(c.maxRedemptions)}` : ''}</td>
+            <td>${c.expiresAt ? esc(String(c.expiresAt).slice(0, 10)) : 'never'}</td>
+            <td>${c.active ? '<span class="badge up">active</span>' : '<span class="badge down">inactive</span>'}</td>
+            <td><button class="btn small ghost" data-hist="${c.id}">History</button>
+            <button class="btn small ghost" data-toggle="${c.id}" data-on="${c.active ? 1 : 0}">${c.active ? 'Deactivate' : 'Activate'}</button>
+            <button class="btn small danger" data-delcode="${c.id}" data-text="${esc(c.code)}">Delete</button></td></tr>`).join('')}</table><div id="histBox"></div>`
+          : '<p>No discount codes yet. Create the first one above.</p>'}`;
+      const typeSel = $('#dcType');
+      const planWrap = $('#dcPlanWrap');
+      typeSel.addEventListener('change', () => { planWrap.style.display = typeSel.value === 'free_days' ? '' : 'none'; });
+      $('#dcf').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const f = e.target;
+        const body = {
+          code: f.code.value.trim() || undefined,
+          type: f.type.value,
+          value: Number(f.value.value),
+          planKey: f.type.value === 'free_days' ? f.planKey.value : undefined,
+          maxRedemptions: f.maxRedemptions.value ? Number(f.maxRedemptions.value) : undefined,
+          expiresAt: f.expiresAt.value ? new Date(`${f.expiresAt.value}T23:59:59`).toISOString() : undefined,
+          perUserOnce: f.perUserOnce.checked,
+        };
+        try {
+          const out = await api('/api/admin/discount-codes', { method: 'POST', body: JSON.stringify(body) });
+          await load();
+          const out2 = $('#dcOut');
+          if (out2) out2.innerHTML = `<div class="ok">Code <b class="mono">${esc(out.code.code)}</b> created.</div>`;
+        } catch (err) { $('#dcOut').innerHTML = errBox(err); }
+      });
+      $('#ac').querySelectorAll('[data-toggle]').forEach((btn) => btn.addEventListener('click', async () => {
+        try { await api(`/api/admin/discount-codes/${btn.getAttribute('data-toggle')}`, { method: 'PATCH', body: JSON.stringify({ active: btn.getAttribute('data-on') !== '1' }) }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+      $('#ac').querySelectorAll('[data-delcode]').forEach((btn) => btn.addEventListener('click', async () => {
+        if (!confirm(`Delete code ${btn.getAttribute('data-text')}? Its redemption history is deleted too.`)) return;
+        try { await api(`/api/admin/discount-codes/${btn.getAttribute('data-delcode')}`, { method: 'DELETE' }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+      $('#ac').querySelectorAll('[data-hist]').forEach((btn) => btn.addEventListener('click', async () => {
+        const box = $('#histBox');
+        box.innerHTML = '<p class="muted small">Loading…</p>';
+        try {
+          const h = await api(`/api/admin/discount-codes/${btn.getAttribute('data-hist')}/redemptions`);
+          box.innerHTML = `<div class="card" style="margin-top:14px"><h3>Redemptions — <span class="mono">${esc(h.code.code)}</span></h3>
+            ${h.redemptions.length ? `<table class="tbl"><tr><th>Customer</th><th>Granted</th><th>When</th></tr>
+              ${h.redemptions.map((x) => `<tr><td>${esc(x.userEmail)}</td><td>${grantedText(x.granted)}</td><td>${esc(String(x.createdAt || '').slice(0, 16).replace('T', ' '))}</td></tr>`).join('')}</table>`
+              : '<p class="small muted">No redemptions yet.</p>'}</div>`;
+        } catch (e) { box.innerHTML = errBox(e); }
+      }));
+    } catch (e) { $('#ac').innerHTML = errBox(e); }
+  };
+  load();
+}
 async function adminSitePage() {
   view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('site')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
   wireAdminOut();
@@ -1682,7 +1787,7 @@ function route() {
   if (parts[0] === 'admin-reset') return resetPage(parts[1] || '', true);
   if (parts[0] === 'admin') {
     if (!parts[1]) return adminGate();
-    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, site: adminSitePage, providers: adminProvidersPage, database: adminDatabasePage, settings: adminSettingsPage };
+    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, discounts: adminDiscountsPage, site: adminSitePage, providers: adminProvidersPage, database: adminDatabasePage, settings: adminSettingsPage };
     return (pages[parts[1]] || adminStatsPage)();
   }
   if (parts[0] === 'app') {
