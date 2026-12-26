@@ -134,7 +134,7 @@ function ebayErrBox(err) {
   return errBox(err);
 }
 function ebayKeysBox() {
-  return `<div class="notice">eBay research is not switched on yet — the admin still needs to add the eBay developer Cert ID in Admin → Providers.</div>`;
+  return `<div class="notice">eBay research is not switched on yet — this part is still being set up. Please check back soon.</div>`;
 }
 
 /* MarketLens nav groups for the app sidebar (Phase 1). */

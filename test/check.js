@@ -1761,15 +1761,18 @@ async function main() {
     // research AND store features report the keys problem, distinctly.
     await call('admin', 'PUT', '/api/admin/providers', { providers: { ebay: { appId: '', certId: EBAY_CREDS.certId, ruName: EBAY_CREDS.ruName, env: 'production' } } });
     const rsNoKeys = await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('LED headlight bulbs'));
-    check('ebay errors: research without keys \u2192 503 EBAY_KEYS_NOT_CONFIGURED naming the missing Cert ID step',
+    check('ebay errors: research without keys \u2192 503 EBAY_KEYS_NOT_CONFIGURED with the customer-safe setup message (no admin/key talk)',
       rsNoKeys.status === 503 && rsNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED'
-      && /Cert ID/.test(rsNoKeys.json.error || '') && !/temporarily unavailable/.test(rsNoKeys.json.error || ''), rsNoKeys.json);
+      && (rsNoKeys.json.error || '') === 'eBay research is not switched on yet \u2014 this part is still being set up. Please check back soon.'
+      && !/Admin|Cert ID|Providers/.test(rsNoKeys.json.error || '') && !/temporarily unavailable/.test(rsNoKeys.json.error || ''), rsNoKeys.json);
     const compNoKeys = await call('customer', 'GET', '/api/ebay/research/seller?keyword=' + encodeURIComponent('Brake pads'));
-    check('ebay errors: competitor research without keys \u2192 EBAY_KEYS_NOT_CONFIGURED',
-      compNoKeys.status === 503 && compNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED', compNoKeys.json);
+    check('ebay errors: competitor research without keys \u2192 EBAY_KEYS_NOT_CONFIGURED (customer-safe message)',
+      compNoKeys.status === 503 && compNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED'
+      && !/Admin|Cert ID|Providers/.test(compNoKeys.json.error || ''), compNoKeys.json);
     const trendNoKeys = await call('customer', 'GET', '/api/ebay/research/trend?keyword=' + encodeURIComponent('LED headlight bulbs'));
-    check('ebay errors: trend reads without keys \u2192 EBAY_KEYS_NOT_CONFIGURED',
-      trendNoKeys.status === 503 && trendNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED', trendNoKeys.json);
+    check('ebay errors: trend reads without keys \u2192 EBAY_KEYS_NOT_CONFIGURED (customer-safe message)',
+      trendNoKeys.status === 503 && trendNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED'
+      && !/Admin|Cert ID|Providers/.test(trendNoKeys.json.error || ''), trendNoKeys.json);
     const syncNoKeys = await call('customer', 'POST', '/api/ebay/store/sync', {});
     check('ebay errors: store sync checks keys before the store \u2192 EBAY_KEYS_NOT_CONFIGURED',
       syncNoKeys.status === 503 && syncNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED', syncNoKeys.json);

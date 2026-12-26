@@ -1392,7 +1392,7 @@ function ebayKeys() {
  * "temporarily unavailable": public research needs ONLY the developer
  * keys (an application token); store features additionally need the
  * client's OAuth connection. Each failure names its real cause. */
-const EBAY_KEYS_MESSAGE = 'eBay research is not switched on yet — the admin still needs to add the eBay developer Cert ID in Admin → Providers.';
+const EBAY_KEYS_MESSAGE = 'eBay research is not switched on yet — this part is still being set up. Please check back soon.';
 const EBAY_STORE_MESSAGE = "The client's eBay store is not connected yet — research still works without it, but store features (publishing, store sync, orders and repricing) need the client to connect their store first.";
 function ebayKeysMissing(res) {
   return res.status(503).json({ error: EBAY_KEYS_MESSAGE, code: 'EBAY_KEYS_NOT_CONFIGURED' });
