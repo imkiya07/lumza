@@ -137,6 +137,7 @@ const SIDEBAR_GROUPS = [
     ['#/app/calculator', 'Profit Calculator', '🧮'],
     ['#/app/arbitrage', 'Arbitrage Finder', '⚖️'],
     ['#/app/ebay', 'eBay Listings', '🛒'],
+    ['#/app/ebay-pro', 'eBay Research Pro', '📊'],
     ['#/app/watchlist', 'Watchlist', '⭐'],
     ['#/app/tracked', 'Tracked', '📈'],
   ]],
@@ -1853,6 +1854,369 @@ async function ebayPage() {
   } catch (e) { /* ignore */ }
 }
 
+/* --------------------------- eBay Research Pro --------------------------- */
+/* ZIK-style research + AutoDS-style selling tools for the connected
+ * client store. Every number shown comes from the API (real eBay data
+ * or a stored snapshot of it); sold figures carry their source label.
+ * The repricer runs ONLY when the button below is pressed — there is
+ * no background repricing job. */
+async function ebayProPage() {
+  view.innerHTML = `<div class="wrap"><h1>eBay Research Pro</h1>
+    <p class="muted">Research like ZIK Analytics and run the connected client store like AutoDS — inside Lumza. <a href="#/app/ebay">← eBay Listings &amp; drafts</a></p>
+    <div id="proDash"><p class="muted">Loading store dashboard…</p></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Keyword research</h3>
+      <form id="proKw" class="filters"><div class="f grow"><label>Keyword</label><input name="q" required placeholder="e.g. LED headlight bulbs 9005"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Research</button></div></form>
+      <div id="proKwOut"></div><div id="proTrend"></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Competitor research</h3>
+      <form id="proComp" class="filters"><div class="f grow"><label>eBay seller username</label><input name="username" placeholder="e.g. a competing store's username"></div>
+      <div class="f grow"><label>…or keyword (top sellers)</label><input name="keyword" placeholder="e.g. brake pads"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Research competitor</button></div></form>
+      <p class="small muted">Seller listings are public eBay Browse data — researching a competitor does not need their permission or the client store's connection.</p>
+      <div id="proCompOut"></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Category explorer</h3>
+      <p><button class="btn small" id="proCatLoad" type="button">Load eBay categories</button></p>
+      <div id="proCatOut"></div><div id="proCatRes"></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Title / SEO analyzer</h3>
+      <form id="proTitle" class="filters"><div class="f grow"><label>Listing title</label><input name="title" required placeholder="Paste a title to score"></div>
+      <div class="f grow"><label>Target keyword (optional)</label><input name="keyword" placeholder="e.g. LED headlight bulbs"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Analyze title</button></div></form>
+      <div id="proTitleOut"></div><div id="proTitleHist"></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Bulk tools</h3>
+      <p class="small muted">CSV import: columns <span class="mono">title, price, quantity, image_url, category_id, category_name, condition, description, specifics</span> (specifics = a JSON object). Any extra column becomes an item specific. Bad rows are reported, never silently dropped.</p>
+      <p><input type="file" id="proCsv" accept=".csv,text/csv"> <button class="btn small" id="proCsvBtn" type="button">Import CSV as drafts</button></p>
+      <div id="proCsvOut"></div>
+      <div id="proBulkList" style="margin-top:14px"><p class="muted">Loading drafts…</p></div>
+      <div id="proBulkOut"></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Store listings (synced)</h3>
+      <div id="proStore"><p class="muted">Loading…</p></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Orders (last 30 days)</h3>
+      <div id="proOrders"><p class="muted">Loading…</p></div></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">Repricing</h3>
+      <p class="small muted">Rules are checked only when you press <b>Run repricer now</b> — Lumza does <b>not</b> reprice in the background (the server sleeps when idle, so a background repricer would be a promise we cannot keep). A run compares each live listing against competing active listings, respects the floor price, and logs every decision.</p>
+      <form id="proRule" class="filters">
+        <div class="f"><label>Scope</label><select name="scope"><option value="store">Whole store</option><option value="listing">One listing</option></select></div>
+        <div class="f"><label>Listing (for one-listing rules)</label><input name="listingId" type="number" min="1" placeholder="draft ID"></div>
+        <div class="f"><label>Floor price ($)</label><input name="floor" type="number" min="0" step="0.01" value="0"></div>
+        <div class="f"><label>Undercut by</label><input name="undercutValue" type="number" min="0" step="0.1" value="1"></div>
+        <div class="f"><label>Type</label><select name="undercutType"><option value="pct">% below cheapest</option><option value="fixed">$ below cheapest</option></select></div>
+        <div class="f"><label>&nbsp;</label><button class="btn small" type="submit">Add rule</button></div></form>
+      <div id="proRules"><p class="muted">Loading rules…</p></div>
+      <p><button class="btn" id="proRun" type="button">Run repricer now</button></p>
+      <div id="proRunOut"></div>
+      <h4>Reprice log</h4><div id="proLog"><p class="muted">Loading…</p></div></div>
+  </div>`;
+
+  const soldBadge = (s) => s && s.source
+    ? `<span class="badge est">sold source: ${s.source === 'marketplace_insights' ? 'Marketplace Insights' : 'sold-listing pages'}</span>` : '';
+  const aggHtml = (a, s, st) => a ? `<div class="stats">
+      <span>Active listings: <b>${num(a.activeCount || 0)}</b></span>
+      <span>Median active price: <b>${money(a.medianActiveCents)}</b></span>
+      <span>Range: <b>${money(a.priceMinCents)} – ${money(a.priceMaxCents)}</b></span>
+      ${s && s.medianCents != null ? `<span>Sold median: <b>${money(s.medianCents)}</b> (${num(s.count || 0)} sold)</span>` : ''}
+      ${st != null ? `<span>Sell-through (estimate): <b>${st}%</b></span>` : ''}
+    </div>${soldBadge(s)}` : '';
+  const topSellersHtml = (a) => a && a.topSellers && a.topSellers.length
+    ? `<h4>Top sellers</h4><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Seller</th><th class="num">Units sold (on sampled listings)</th><th class="num">Listings sampled</th></tr></thead><tbody>
+      ${a.topSellers.map((t) => `<tr><td>${esc(t.username)}</td><td class="num">${t.soldKnown ? num(t.soldTotal) : '—'}</td><td class="num">${num(t.listings)}</td></tr>`).join('')}</tbody></table></div>
+      <p class="small muted">Sold counts come from the sold quantities eBay reports on active listings; "—" means eBay did not report a sold quantity for that seller's sampled listings.</p>` : '';
+
+  /* ------------------------------ dashboard ------------------------------ */
+  async function loadDash() {
+    const box = $('#proDash');
+    try {
+      const d = await api('/api/ebay/store/dashboard');
+      box.innerHTML = `<div class="kpis">
+        <div class="kpi"><span>Live store listings</span><b>${num(d.liveListings)}</b></div>
+        <div class="kpi"><span>Total listed value</span><b>${money(d.listedValueCents)}</b></div>
+        <div class="kpi"><span>Orders (7d / 30d)</span><b>${num(d.orders7d)} / ${num(d.orders30d)}</b></div>
+        <div class="kpi"><span>Revenue (30d)</span><b>${money(d.revenue30dCents)}</b></div>
+        <div class="kpi"><span>Arbitrage opportunities</span><b>${num(d.arbitrageOpportunities)}</b></div>
+        <div class="kpi"><span>Ended (relist queue)</span><b>${num(d.endedListings)}</b></div></div>
+        <p class="small muted">${d.lastSync ? `Store last synced ${esc(String(d.lastSync.at || '').slice(0, 16).replace('T', ' '))} (${num(d.lastSync.offers || 0)} offers).` : 'The store has not been synced yet — sync pulls the client store\'s live offers into Lumza.'}
+        <button class="btn small" id="proSync" type="button">Sync store now</button></p><div id="proSyncOut"></div>`;
+      $('#proSync').addEventListener('click', async () => {
+        const out = $('#proSyncOut');
+        out.innerHTML = '<p class="muted small">Syncing from eBay…</p>';
+        try {
+          const r = await api('/api/ebay/store/sync', { method: 'POST', body: '{}' });
+          out.innerHTML = `<div class="ok">Synced ${num(r.summary.total)} offers (${num(r.summary.live)} live, ${num(r.summary.ended)} ended).</div>`;
+          loadDash(); loadStore();
+        } catch (e) { out.innerHTML = errBox(e); }
+      });
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+
+  /* --------------------------- keyword research -------------------------- */
+  async function loadTrend(keyword) {
+    const box = $('#proTrend');
+    try {
+      const r = await api(`/api/ebay/research/trend?keyword=${encodeURIComponent(keyword)}`);
+      if (!r.snapshots || r.snapshots.length < 2) { box.innerHTML = '<p class="small muted">Trend: each research run saves a snapshot — run this keyword again later and the trend chart appears here.</p>'; return; }
+      box.innerHTML = `<h4>Trend — median active price</h4>${lineChartSvg(r.snapshots, (p) => p.medianActiveCents, '#23b7f2', (v) => money(v))}
+        <h4>Trend — sell-through estimate (%)</h4>${lineChartSvg(r.snapshots, (p) => p.sellThroughPct, '#f5a623', (v) => v + '%')}`;
+    } catch (e) { box.innerHTML = ''; }
+  }
+  $('#proKw').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const q = e.target.q.value.trim();
+    const box = $('#proKwOut');
+    if (!q) return;
+    box.innerHTML = '<p class="muted">Researching eBay…</p>';
+    try {
+      const r = await api(`/api/ebay/research/search?q=${encodeURIComponent(q)}&limit=50`);
+      box.innerHTML = (r.browseError ? `<div class="err">${esc(r.browseError)}</div>` : '')
+        + aggHtml(r.aggregates, r.sold, r.sellThroughPct) + topSellersHtml(r.aggregates)
+        + `<p class="small muted">This run was saved as a research snapshot for the trend view.</p>`;
+      loadTrend(q);
+    } catch (err) { box.innerHTML = errBox(err); }
+  });
+
+  /* ------------------------- competitor research ------------------------- */
+  $('#proComp').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const username = f.username.value.trim();
+    const keyword = f.keyword.value.trim();
+    const box = $('#proCompOut');
+    if (!username && !keyword) { box.innerHTML = '<div class="err">Enter a seller username or a keyword.</div>'; return; }
+    box.innerHTML = '<p class="muted">Researching…</p>';
+    try {
+      const qs = username ? `username=${encodeURIComponent(username)}` : `keyword=${encodeURIComponent(keyword)}`;
+      const r = await api(`/api/ebay/research/seller?${qs}`);
+      box.innerHTML = aggHtml(r.aggregates, null, null) + topSellersHtml(r.aggregates)
+        + (r.items && r.items.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Listing</th><th>Seller</th><th class="num">Price</th><th class="num">Sold</th></tr></thead><tbody>
+          ${r.items.slice(0, 30).map((it) => `<tr><td><b>${esc(it.title)}</b></td><td>${esc(it.seller || '—')}</td><td class="num">${money(it.priceCents)}</td><td class="num">${it.soldQuantity != null ? num(it.soldQuantity) : '—'}</td></tr>`).join('')}</tbody></table></div>` : '<p>No listings found.</p>');
+    } catch (err) { box.innerHTML = errBox(err); }
+  });
+
+  /* --------------------------- category explorer ------------------------- */
+  $('#proCatLoad').addEventListener('click', async () => {
+    const box = $('#proCatOut');
+    box.innerHTML = '<p class="muted">Loading the eBay category tree…</p>';
+    try {
+      const r = await api('/api/ebay/research/category-tree');
+      const renderNodes = (nodes, depth) => nodes.map((n) => `<div style="margin:4px 0 4px ${depth * 18}px">
+        <button class="btn small ghost" data-cat="${esc(n.categoryId || '')}" data-name="${esc(n.name)}" type="button">${esc(n.name)}</button>
+        ${n.children && n.children.length ? renderNodes(n.children, depth + 1) : ''}</div>`).join('');
+      box.innerHTML = `<p class="small muted">Click a category to research it (aggregates are cached for 10 minutes).</p>` + renderNodes(r.tree || [], 0);
+      box.querySelectorAll('[data-cat]').forEach((btn) => btn.addEventListener('click', async () => {
+        const res = $('#proCatRes');
+        res.innerHTML = '<p class="muted">Researching category…</p>';
+        try {
+          const cr = await api(`/api/ebay/research/category?categoryId=${encodeURIComponent(btn.getAttribute('data-cat'))}&name=${encodeURIComponent(btn.getAttribute('data-name'))}`);
+          res.innerHTML = `<h4>${esc(cr.name)}${cr.cached ? ' <span class="badge">cached</span>' : ''}</h4>` + aggHtml(cr.aggregates, cr.sold, cr.sellThroughPct) + topSellersHtml(cr.aggregates);
+        } catch (err) { res.innerHTML = errBox(err); }
+      }));
+    } catch (e) { box.innerHTML = errBox(e); }
+  });
+
+  /* ----------------------------- title analyzer -------------------------- */
+  async function loadTitleHist() {
+    const box = $('#proTitleHist');
+    try {
+      const r = await api('/api/ebay/research/analyses?limit=10');
+      if (!r.items || !r.items.length) { box.innerHTML = ''; return; }
+      box.innerHTML = `<h4>Recent analyses</h4><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Title</th><th class="num">Score</th><th>When</th></tr></thead><tbody>
+        ${r.items.map((a) => `<tr><td>${esc(a.title)}</td><td class="num"><b>${a.score}/100</b></td><td>${esc(String(a.createdAt || '').slice(0, 16).replace('T', ' '))}</td></tr>`).join('')}</tbody></table></div>`;
+    } catch (e) { box.innerHTML = ''; }
+  }
+  $('#proTitle').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const box = $('#proTitleOut');
+    box.innerHTML = '<p class="muted">Scoring…</p>';
+    try {
+      const r = await api('/api/ebay/research/analyze-title', { method: 'POST', body: JSON.stringify({ title: f.title.value.trim(), keyword: f.keyword.value.trim() }) });
+      const a = r.analysis;
+      box.innerHTML = `<p>Score: <b>${a.score}/100</b> · ${a.length}/140 characters</p>
+        <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Check</th><th class="num">Score</th><th>Note</th></tr></thead><tbody>
+        ${a.breakdown.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.score}/${b.max}</td><td class="small">${esc(b.note || '')}</td></tr>`).join('')}</tbody></table></div>
+        ${a.issues && a.issues.length ? `<ul>${a.issues.map((i) => `<li class="small">${esc(i)}</li>`).join('')}</ul>` : '<p class="small">No issues found.</p>'}
+        ${a.suggestion ? `<p class="small">Suggested title: <b>${esc(a.suggestion)}</b></p>` : ''}`;
+      loadTitleHist();
+    } catch (err) { box.innerHTML = errBox(err); }
+  });
+  loadTitleHist();
+
+  /* -------------------------------- bulk tools --------------------------- */
+  $('#proCsvBtn').addEventListener('click', async () => {
+    const file = $('#proCsv').files[0];
+    const box = $('#proCsvOut');
+    if (!file) { box.innerHTML = '<div class="err">Choose a CSV file first.</div>'; return; }
+    box.innerHTML = '<p class="muted">Importing…</p>';
+    try {
+      const text = await file.text();
+      const r = await api('/api/ebay/listings/import-csv', { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: text });
+      box.innerHTML = `<div class="ok">Imported ${num(r.created)} drafts.</div>`
+        + (r.errors && r.errors.length ? `<div class="err">Rows with problems:<br>${r.errors.map((x) => `Row ${x.row}: ${esc(x.message)}`).join('<br>')}</div>` : '');
+      loadBulkList();
+    } catch (e) { box.innerHTML = errBox(e); }
+  });
+  async function loadBulkList() {
+    const box = $('#proBulkList');
+    try {
+      const r = await api('/api/ebay/listings');
+      const items = r.items || [];
+      if (!items.length) { box.innerHTML = '<p class="muted">No drafts yet — import a CSV or create drafts from research.</p>'; return; }
+      box.innerHTML = `<div class="tbl-wrap"><table class="tbl"><thead><tr><th></th><th>Draft</th><th class="num">Price</th><th class="num">Qty</th><th>Status</th></tr></thead><tbody>
+        ${items.map((it) => `<tr><td><input type="checkbox" class="proBulkSel" value="${it.id}"></td><td><b>${esc(it.title || '(untitled)')}</b> <span class="small muted">#${it.id}</span></td><td class="num">${money(it.priceCents)}</td><td class="num">${num(it.quantity)}</td><td>${esc(it.status)}</td></tr>`).join('')}</tbody></table></div>
+        <form id="proBulkAct" class="filters">
+          <div class="f"><label>Bulk action</label><select name="action"><option value="price-adjust">Adjust price</option><option value="set-quantity">Set quantity</option><option value="delete">Delete drafts</option></select></div>
+          <div class="f"><label>Mode (price)</label><select name="mode"><option value="pct">% change</option><option value="fixed">cents change</option></select></div>
+          <div class="f"><label>Amount (% or cents)</label><input name="amount" type="number" step="any" value="0"></div>
+          <div class="f"><label>Quantity</label><input name="quantity" type="number" min="0" value="1"></div>
+          <div class="f"><label>&nbsp;</label><button class="btn small" type="submit">Apply to selected</button></div>
+          <div class="f"><label>&nbsp;</label><button class="btn small" id="proBulkPub" type="button">Bulk publish…</button></div></form>
+        <div id="proBulkPubOut"></div>`;
+      const selectedIds = () => [...box.querySelectorAll('.proBulkSel:checked')].map((c) => Number(c.value));
+      $('#proBulkAct').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const f = ev.target;
+        const ids = selectedIds();
+        const out = $('#proBulkOut');
+        if (!ids.length) { out.innerHTML = '<div class="err">Select at least one draft.</div>'; return; }
+        if (f.action.value === 'delete' && !confirm(`Delete ${ids.length} selected draft(s)? Live listings are never deleted here.`)) return;
+        try {
+          const rr = await api('/api/ebay/listings/bulk', { method: 'POST', body: JSON.stringify({ ids, action: f.action.value, mode: f.mode.value, amount: Number(f.amount.value), quantity: Number(f.quantity.value) }) });
+          const bad = rr.results.filter((x) => !x.ok);
+          out.innerHTML = `<div class="ok">Applied to ${rr.results.length - bad.length} of ${rr.results.length} listings.</div>`
+            + (bad.length ? `<div class="err">${bad.map((x) => `#${x.id}: ${esc(x.error)}`).join('<br>')}</div>` : '');
+          loadBulkList();
+        } catch (err) { out.innerHTML = errBox(err); }
+      });
+      $('#proBulkPub').addEventListener('click', async () => {
+        const out = $('#proBulkPubOut');
+        const ids = selectedIds();
+        if (!ids.length) { out.innerHTML = '<div class="err">Select at least one draft.</div>'; return; }
+        out.innerHTML = '<p class="muted">Checking every listing against the publish gates…</p>';
+        try {
+          const pv = await api('/api/ebay/listings/bulk-publish/preview', { method: 'POST', body: JSON.stringify({ ids }) });
+          out.innerHTML = `<div class="card"><h4 style="margin-top:0">Batch publish preview — ${num(pv.readyCount)} of ${pv.preview.length} ready</h4>
+            ${pv.preview.map((p) => `<p class="small">${p.ready ? '✅' : '⛔'} <b>${esc(p.title || ('#' + p.id))}</b> ${p.ready ? `— will go LIVE at ${money(p.priceCents)}` : `— ${p.reasons.map(esc).join(' ')}`}</p>`).join('')}
+            ${pv.readyCount ? `<p><button class="btn danger" id="proBulkPubGo" type="button">Publish ${num(pv.readyCount)} listing(s) LIVE on the client's store</button></p>` : '<p class="small muted">Nothing is ready to publish — fix the reasons above first.</p>'}</div>`;
+          const go = $('#proBulkPubGo');
+          if (go) go.addEventListener('click', async () => {
+            go.disabled = true;
+            try {
+              const readyIds = pv.preview.filter((p) => p.ready).map((p) => p.id);
+              const rr = await api('/api/ebay/listings/bulk-publish', { method: 'POST', body: JSON.stringify({ ids: readyIds, confirm: true }) });
+              const okN = rr.results.filter((x) => x.ok).length;
+              out.innerHTML = `<div class="ok">Published ${okN} of ${rr.results.length} listings.</div>`
+                + rr.results.filter((x) => !x.ok).map((x) => `<div class="err">#${x.id}: ${esc(x.error || 'failed')}</div>`).join('');
+              loadBulkList();
+            } catch (err) { out.innerHTML = errBox(err); }
+          });
+        } catch (err) { out.innerHTML = errBox(err); }
+      });
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  loadBulkList();
+
+  /* ------------------------------ store listings ------------------------- */
+  async function loadStore() {
+    const box = $('#proStore');
+    try {
+      const r = await api('/api/ebay/store/listings');
+      if (!r.items || !r.items.length) { box.innerHTML = '<p class="muted">No synced offers yet — use "Sync store now" on the dashboard above (the client store must be connected).</p>'; return; }
+      box.innerHTML = `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Listing</th><th class="num">Price</th><th class="num">Qty</th><th>Status</th><th></th></tr></thead><tbody>
+        ${r.items.map((o) => `<tr><td>${o.imageUrl ? `<img class="thumb" src="${esc(o.imageUrl)}" alt=""> ` : ''}<b>${esc(o.title || o.sku || '')}</b><br><span class="small muted">${o.listingUrl ? `<a href="${esc(o.listingUrl)}" target="_blank" rel="noopener">view on eBay</a>` : ''}</span>
+          ${o.arbitrageFlag ? `<br><span class="badge est">⚠ priced below the arbitrage bar — Lumza's last eBay sold median for "${esc(o.arbitrageMatch ? o.arbitrageMatch.keyword : '')}" was ${money(o.arbitrageMatch ? o.arbitrageMatch.ebayMedianCents : null)} (best-effort match)</span>` : ''}</td>
+          <td class="num">${money(o.priceCents)}</td><td class="num">${o.quantity == null ? '—' : num(o.quantity)}</td><td>${esc(o.status || '')}</td>
+          <td>${o.status === 'ENDED' ? `<button class="btn small" data-relist="${esc(o.offerId)}" type="button">Relist as draft</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
+      box.querySelectorAll('[data-relist]').forEach((btn) => btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const rr = await api('/api/ebay/store/relist', { method: 'POST', body: JSON.stringify({ offerId: btn.getAttribute('data-relist') }) });
+          btn.textContent = `Draft #${rr.item.id} created ✓`;
+          loadBulkList();
+        } catch (e) { btn.textContent = 'Failed — retry'; btn.disabled = false; }
+      }));
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  loadStore();
+
+  /* --------------------------------- orders ------------------------------ */
+  async function loadOrders() {
+    const box = $('#proOrders');
+    try {
+      const r = await api('/api/ebay/orders?days=30');
+      box.innerHTML = (r.note ? `<p class="small muted">${esc(r.note)}</p>` : '')
+        + (r.items && r.items.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Order</th><th>Items</th><th>Buyer</th><th class="num">Total</th><th>Fulfilment</th><th>Tracking</th></tr></thead><tbody>
+          ${r.items.map((o) => `<tr><td><b>${esc(o.orderId)}</b><br><span class="small muted">${esc(String(o.createdAt || '').slice(0, 10))}</span></td>
+            <td class="small">${o.items.map((i) => `${esc(i.title)} ×${i.quantity}`).join('<br>')}</td>
+            <td>${esc(o.buyerMasked || '—')}</td><td class="num">${money(o.totalCents)}</td><td>${esc(o.fulfillmentStatus || '—')}</td>
+            <td><form class="proTrack" data-order="${esc(o.orderId)}"><input name="carrier" placeholder="Carrier (e.g. USPS)" required size="10"> <input name="trackingNumber" placeholder="Tracking #" required size="12"> <button class="btn small" type="submit">Upload</button></form></td></tr>`).join('')}</tbody></table></div>`
+          : '<p class="muted">No orders in the last 30 days.</p>');
+      box.querySelectorAll('.proTrack').forEach((f) => f.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const orderId = f.getAttribute('data-order');
+        if (!confirm(`Upload this tracking number to eBay order ${orderId}? The buyer will see it.`)) return;
+        try {
+          await api(`/api/ebay/orders/${encodeURIComponent(orderId)}/tracking`, { method: 'POST', body: JSON.stringify({ carrier: f.carrier.value.trim(), trackingNumber: f.trackingNumber.value.trim(), confirm: true }) });
+          f.innerHTML = '<span class="badge up">tracking uploaded ✓</span>';
+        } catch (e) { alert(e.message || 'Tracking upload failed.'); }
+      }));
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  loadOrders();
+
+  /* -------------------------------- repricing ---------------------------- */
+  async function loadRules() {
+    const box = $('#proRules');
+    try {
+      const r = await api('/api/ebay/reprice-rules');
+      box.innerHTML = r.items && r.items.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Scope</th><th class="num">Floor</th><th>Undercut</th><th>On</th><th></th></tr></thead><tbody>
+        ${r.items.map((x) => `<tr><td>${x.scope === 'listing' ? `Listing #${x.listingId}` : 'Whole store'}</td><td class="num">${money(x.floorCents)}</td>
+          <td>${x.undercutType === 'pct' ? `${x.undercutValue}%` : money(x.undercutValue)} below cheapest</td><td>${x.enabled ? '✓' : '—'}</td>
+          <td><button class="btn small ghost" data-ruledel="${x.id}" type="button">Delete</button></td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted">No repricing rules yet.</p>';
+      box.querySelectorAll('[data-ruledel]').forEach((btn) => btn.addEventListener('click', async () => {
+        try { await api(`/api/ebay/reprice-rules/${btn.getAttribute('data-ruledel')}`, { method: 'DELETE' }); loadRules(); }
+        catch (e) { alert(e.message || 'Delete failed.'); }
+      }));
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  async function loadLog() {
+    const box = $('#proLog');
+    try {
+      const r = await api('/api/ebay/reprice-log?limit=30');
+      box.innerHTML = r.items && r.items.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>When</th><th>Listing</th><th>Action</th><th class="num">Old → New</th><th>Note</th></tr></thead><tbody>
+        ${r.items.map((x) => `<tr><td class="small">${esc(String(x.createdAt || '').slice(0, 16).replace('T', ' '))}</td><td>#${x.listingId || '—'} ${esc(x.sku || '')}</td><td>${esc(x.action)}</td>
+          <td class="num">${x.oldPriceCents != null ? money(x.oldPriceCents) : '—'}${x.newPriceCents != null ? ` → ${money(x.newPriceCents)}` : ''}</td><td class="small">${esc(x.message || '')}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted">No repricer runs yet.</p>';
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  $('#proRule').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      await api('/api/ebay/reprice-rules', { method: 'POST', body: JSON.stringify({
+        scope: f.scope.value,
+        listingId: f.listingId.value ? Number(f.listingId.value) : null,
+        floorCents: Math.round(Number(f.floor.value) * 100),
+        undercutType: f.undercutType.value,
+        undercutValue: f.undercutType.value === 'fixed' ? Math.round(Number(f.undercutValue.value) * 100) : Number(f.undercutValue.value),
+        enabled: true,
+      }) });
+      loadRules();
+    } catch (err) { alert(err.message || 'Rule could not be saved.'); }
+  });
+  $('#proRun').addEventListener('click', async () => {
+    const out = $('#proRunOut');
+    out.innerHTML = '<p class="muted">Running the repricer against live eBay data…</p>';
+    try {
+      const r = await api('/api/ebay/reprice-rules/run', { method: 'POST', body: '{}' });
+      const upd = r.results.filter((x) => x.action === 'updated').length;
+      out.innerHTML = `<div class="ok">Run complete: ${num(upd)} price update(s), ${num(r.results.length - upd)} skipped/failed — every decision is in the log below.</div>`;
+      loadLog(); loadDash();
+    } catch (e) { out.innerHTML = errBox(e); }
+  });
+  loadDash();
+  loadRules();
+  loadLog();
+}
+
 /* ------------------------------- watchlist -------------------------------- */
 function changeBadge(changeCents) {
   if (changeCents == null) return '';
@@ -2430,7 +2794,19 @@ async function adminEbayPage() {
         <label>Marketplace<input name="marketplaceId" value="${esc(s.marketplaceId || 'EBAY_US')}"></label>
       </div>
       <p class="small muted">Handling time, shipping, payment and returns come from the connected account's own eBay policies, chosen per listing at publish time — they are never invented here. The RuName redirect URL to paste in the eBay developer portal is: <span class="mono">${esc(r.callbackUrl)}</span></p>
-      <button class="btn" type="submit">Save settings</button><div id="ebSetOut"></div></form>`;
+      <button class="btn" type="submit">Save settings</button><div id="ebSetOut"></div></form>
+      <div class="card" style="margin-top:14px"><h3>eBay Pro (Research + Selling suite)</h3>
+      ${(() => { const p = r.pro || {}; return `<div class="kpis">
+        <div class="kpi"><span>Research snapshots</span><b>${num(p.researchSnapshots || 0)}</b></div>
+        <div class="kpi"><span>Title analyses</span><b>${num(p.titleAnalyses || 0)}</b></div>
+        <div class="kpi"><span>Synced store offers</span><b>${num(p.storeOffers || 0)}</b></div>
+        <div class="kpi"><span>…live / ended</span><b>${num(p.storeOffersLive || 0)} / ${num(p.storeOffersEnded || 0)}</b></div>
+        <div class="kpi"><span>Synced orders</span><b>${num(p.orders || 0)}</b></div>
+        <div class="kpi"><span>Reprice rules / log</span><b>${num(p.repriceRules || 0)} / ${num(p.repriceLogEntries || 0)}</b></div></div>
+        <p class="small muted">Last store sync: ${p.lastStoreSyncAt ? esc(String(p.lastStoreSyncAt).slice(0, 16).replace('T', ' ')) : 'never'}. The repricer runs only when a customer presses "Run repricer now" — there is no background job.</p>`; })()}
+      ${(r.repriceLog || []).length ? `<h4>Recent repricer activity (all customers)</h4><div class="tbl-wrap"><table class="tbl"><thead><tr><th>When</th><th>Listing</th><th>Action</th><th class="num">Old → New</th><th>Note</th></tr></thead><tbody>
+        ${r.repriceLog.map((x) => `<tr><td class="small">${esc(String(x.createdAt || '').slice(0, 16).replace('T', ' '))}</td><td>#${x.listingId || '—'} ${esc(x.sku || '')}</td><td>${esc(x.action)}</td><td class="num">${x.oldPriceCents != null ? money(x.oldPriceCents) : '—'}${x.newPriceCents != null ? ` → ${money(x.newPriceCents)}` : ''}</td><td class="small">${esc(x.message || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="small muted">No repricer runs yet.</p>'}
+      </div>`;
     const linkBtn = $('#ebLinkBtn');
     if (linkBtn) linkBtn.addEventListener('click', async () => {
       const out = $('#ebLinkOut');
@@ -2533,6 +2909,7 @@ function route() {
     if (parts[1] === 'calculator') return calculatorPage();
     if (parts[1] === 'arbitrage') return arbitragePage();
     if (parts[1] === 'ebay') return ebayPage();
+    if (parts[1] === 'ebay-pro') return ebayProPage();
     if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
     if (parts[1] === 'ppc') return ppcPage();
     if (parts[1] === 'reports') return reportsPage();

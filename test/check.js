@@ -71,10 +71,45 @@ let lastEbayTokenBody = null;
 let lastEbayInventoryItem = null;
 let lastEbayOffer = null;
 let lastEbayImageFromUrl = null;
+let lastEbayBulkPrice = null;
+let ebayOrdersScope = true;
 const EBAY_BROWSE_ITEMS = [
-  { itemId: 'v1|111|0', title: 'LED Headlight Bulbs 9005 HB3 High Beam 6000K White Pair', price: { value: '29.99', currency: 'USD' }, condition: 'New', image: { imageUrl: 'https://i.ebayimg.com/images/g/a/s-l500.jpg' }, itemWebUrl: 'https://www.ebay.com/itm/111', shippingOptions: [{ shippingCost: { value: '0.00', currency: 'USD' } }], seller: { username: 'partseller' }, buyingOptions: ['FIXED_PRICE'] },
-  { itemId: 'v1|222|0', title: 'LED Headlight Bulbs 9005 Conversion Kit', price: { value: '24.50', currency: 'USD' }, condition: 'New', itemWebUrl: 'https://www.ebay.com/itm/222', shippingOptions: [{ shippingCost: { value: '4.99', currency: 'USD' } }] },
+  { itemId: 'v1|111|0', title: 'LED Headlight Bulbs 9005 HB3 High Beam 6000K White Pair', price: { value: '29.99', currency: 'USD' }, condition: 'New', image: { imageUrl: 'https://i.ebayimg.com/images/g/a/s-l500.jpg' }, itemWebUrl: 'https://www.ebay.com/itm/111', shippingOptions: [{ shippingCost: { value: '0.00', currency: 'USD' } }], seller: { username: 'partseller' }, buyingOptions: ['FIXED_PRICE'], soldQuantity: 12 },
+  { itemId: 'v1|222|0', title: 'LED Headlight Bulbs 9005 Conversion Kit', price: { value: '24.50', currency: 'USD' }, condition: 'New', itemWebUrl: 'https://www.ebay.com/itm/222', shippingOptions: [{ shippingCost: { value: '4.99', currency: 'USD' } }], seller: { username: 'partseller' }, soldQuantity: 3 },
 ];
+const EBAY_STORE_OFFERS = {
+  total: 2,
+  offers: [
+    { offerId: 'STORE-OFFER-1', sku: 'STORE-SKU-1', status: 'PUBLISHED', marketplaceId: 'EBAY_US', pricingSummary: { price: { value: '25.00', currency: 'USD' } }, availableQuantity: 4, listing: { listingId: '111222333444' } },
+    { offerId: 'STORE-OFFER-2', sku: 'STORE-SKU-2', status: 'ENDED', marketplaceId: 'EBAY_US', pricingSummary: { price: { value: '9.99', currency: 'USD' } }, availableQuantity: 0 },
+  ],
+};
+const EBAY_STORE_ITEMS = {
+  total: 2,
+  inventoryItems: [
+    { sku: 'STORE-SKU-1', product: { title: 'Stub Store Widget', imageUrls: ['https://i.ebayimg.com/images/g/store1/s-l1600.jpg'] } },
+    { sku: 'STORE-SKU-2', product: { title: 'Stub Ended Widget', imageUrls: ['https://i.ebayimg.com/images/g/store2/s-l1600.jpg'] } },
+  ],
+};
+const EBAY_CATEGORY_TREE = {
+  categoryTreeId: '0', categoryTreeVersion: '1',
+  categoryTreeRoot: { childCategoryTreeNodes: [
+    { category: { categoryId: '6000', categoryName: 'eBay Motors' }, childCategoryTreeNodes: [
+      { category: { categoryId: '6028', categoryName: 'Parts & Accessories' }, childCategoryTreeNodes: [] },
+      { category: { categoryId: '6001', categoryName: 'Cars & Trucks' }, childCategoryTreeNodes: [] },
+    ] },
+    { category: { categoryId: '267', categoryName: 'Books' }, childCategoryTreeNodes: [] },
+  ] },
+};
+function ebayStubOrder() {
+  return {
+    orderId: '12-34567-89012', creationDate: new Date().toISOString(),
+    buyer: { username: 'buyer1' },
+    pricingSummary: { total: { value: '45.99', currency: 'USD' } },
+    orderFulfillmentStatus: 'NOT_STARTED', orderPaymentStatus: 'PAID',
+    lineItems: [{ lineItemId: '1001', title: 'Stub Store Widget', quantity: 1, lineItemCost: { value: '25.00', currency: 'USD' } }],
+  };
+}
 const EBAY_CATEGORY_SUGGESTIONS = { categorySuggestions: [
   { category: { categoryId: '33708', categoryName: 'Headlight Bulbs' }, categoryTreeNodeAncestors: [{ categoryId: '6000', categoryName: 'eBay Motors' }, { categoryId: '33700', categoryName: 'Lighting & Lamps' }], relevancy: 'HIGH' },
   { category: { categoryId: '174065', categoryName: 'LED Lights' }, categoryTreeNodeAncestors: [{ categoryId: '6000', categoryName: 'eBay Motors' }], relevancy: 'MEDIUM' },
@@ -454,6 +489,10 @@ const stub = http.createServer(async (req, res) => {
       if (!/insights/i.test(u.searchParams.get('q') || '')) return json(res, 403, { errors: [{ message: 'not for this query' }] });
       return json(res, 200, { itemSales: EBAY_INSIGHTS_SALES });
     }
+    if (/\/commerce\/taxonomy\/v1\/category_tree\/\d+$/.test(p)) {
+      if (req.headers.authorization !== 'Bearer ebay-app-token') return json(res, 401, { errors: [{ message: 'bad app token' }] });
+      return json(res, 200, EBAY_CATEGORY_TREE);
+    }
     if (p.endsWith('/get_category_suggestions')) {
       if (req.headers.authorization !== 'Bearer ebay-app-token') return json(res, 401, { errors: [{ message: 'bad app token' }] });
       return json(res, 200, EBAY_CATEGORY_SUGGESTIONS);
@@ -480,11 +519,25 @@ const stub = http.createServer(async (req, res) => {
       const cif = /^\/sell\/inventory\/v1\/inventory_item\/([^/]+)\/create_image_from_file$/.exec(p);
       if (cif && req.method === 'POST') { await readBody(req); return json(res, 200, { imageUrl: 'https://i.ebayimg.com/images/g/uploaded/s-l1600.jpg' }); }
       if (p === '/sell/inventory/v1/offer' && req.method === 'POST') { lastEbayOffer = JSON.parse(await readBody(req)); return json(res, 200, { offerId: 'OFFER-1' }); }
+      if (p === '/sell/inventory/v1/offer' && req.method === 'GET') return json(res, 200, EBAY_STORE_OFFERS);
+      if (p === '/sell/inventory/v1/inventory_item' && req.method === 'GET') return json(res, 200, EBAY_STORE_ITEMS);
+      if (p === '/sell/inventory/v1/bulk_update_price' && req.method === 'POST') { lastEbayBulkPrice = JSON.parse(await readBody(req)); return json(res, 200, { responses: [{ statusCode: 200 }] }); }
       const pub = /^\/sell\/inventory\/v1\/offer\/([^/]+)\/publish$/.exec(p);
       if (pub && req.method === 'POST') { await readBody(req); return json(res, 200, { listingId: '123456789012' }); }
       const offerIdPath = /^\/sell\/inventory\/v1\/offer\/([^/]+)$/.exec(p);
       if (offerIdPath && req.method === 'GET') return json(res, 200, { offerId: decodeURIComponent(offerIdPath[1]), status: 'PUBLISHED', listing: { listingId: '123456789012' } });
       if (offerIdPath && req.method === 'PUT') { await readBody(req); return json(res, 200, {}); }
+      return json(res, 404, { errors: [{ message: p }] });
+    }
+    if (p.startsWith('/sell/fulfillment/v1/')) {
+      const a = req.headers.authorization;
+      if (a !== 'Bearer ebay-user-token' && a !== 'Bearer ebay-user-token-2') return json(res, 401, { errors: [{ message: 'bad user token' }] });
+      if (!ebayOrdersScope) return json(res, 403, { errors: [{ message: 'The sell.fulfillment scope was not granted.' }] });
+      if (p === '/sell/fulfillment/v1/order' && req.method === 'GET') return json(res, 200, { orders: [ebayStubOrder()], total: 1 });
+      const ship = /^\/sell\/fulfillment\/v1\/order\/([^/]+)\/shipping_fulfillment$/.exec(p);
+      if (ship && req.method === 'POST') { await readBody(req); return json(res, 201, { fulfillmentId: 'FUL-1' }); }
+      const one = /^\/sell\/fulfillment\/v1\/order\/([^/]+)$/.exec(p);
+      if (one && req.method === 'GET') return json(res, 200, ebayStubOrder());
       return json(res, 404, { errors: [{ message: p }] });
     }
     // Bright Data
@@ -1525,6 +1578,163 @@ async function main() {
     const admDb2 = await call('admin', 'GET', '/api/admin/database');
     check('admin database lists ebay_listings with real counts',
       admDb2.json.tables.ebay_listings === 2, admDb2.json.tables);
+
+    // ================= eBay Pro suite (Research Pro + Selling Pro) =========
+    // Block-scoped so its short variable names cannot collide with the
+    // sections above; it reuses draftId/cookies/call/check from them.
+    {
+    // Reconnect the client store (the section above disconnected it).
+    const cuP = await call('customer', 'GET', '/api/ebay/connect-url');
+    const stateP = /state=([a-f0-9]+)/.exec(cuP.json.url)[1];
+    const cbP = await fetch(`http://127.0.0.1:${appPort}/api/ebay/callback?code=good-code&state=${stateP}`);
+    check('pro: store reconnected for the Pro suite', cbP.status === 200, cbP.status);
+
+    // ---- Research Pro: aggregates + snapshot + trend ----
+    const pro1 = await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('LED headlight bulbs') + '&limit=50');
+    check('pro research: aggregates computed (2 active, median 2725, top seller partseller with 15 sold)',
+      pro1.json.aggregates.activeCount === 2 && pro1.json.aggregates.medianActiveCents === 2725
+      && pro1.json.aggregates.topSellers[0].username === 'partseller' && pro1.json.aggregates.topSellers[0].soldTotal === 15, pro1.json.aggregates);
+    check('pro research: snapshot saved with sold source label + sell-through estimate (3 sold / (3+2) = 60%)',
+      !!pro1.json.snapshot && pro1.json.snapshot.soldSource === 'ebay_sold_pages' && pro1.json.snapshot.soldMedianCents === 2499
+      && pro1.json.snapshot.sellThroughPct === 60, pro1.json.snapshot);
+    await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('LED headlight bulbs'));
+    const trend = await call('customer', 'GET', '/api/ebay/research/trend?keyword=' + encodeURIComponent('LED headlight bulbs'));
+    check('pro research: trend returns the saved snapshots oldest → newest',
+      trend.json.snapshots.length >= 2 && trend.json.snapshots[0].keyword === 'LED headlight bulbs', trend.json.snapshots && trend.json.snapshots.length);
+
+    // ---- Competitor research ----
+    const compS = await call('customer', 'GET', '/api/ebay/research/seller?username=partseller');
+    check('pro competitor: seller mode returns that seller\'s active listings',
+      compS.json.mode === 'seller' && compS.json.items.length === 2 && compS.json.aggregates.activeCount === 2, compS.json);
+    const compK = await call('customer', 'GET', '/api/ebay/research/seller?keyword=' + encodeURIComponent('LED headlight'));
+    check('pro competitor: keyword mode ranks top sellers by sold quantity',
+      compK.json.mode === 'keyword' && compK.json.topSellers[0].username === 'partseller' && compK.json.topSellers[0].soldTotal === 15, compK.json.topSellers);
+
+    // ---- Category explorer ----
+    const tree = await call('customer', 'GET', '/api/ebay/research/category-tree');
+    check('pro categories: taxonomy tree parsed (Motors → Parts & Accessories 6028)',
+      tree.json.tree[0].categoryId === '6000' && tree.json.tree[0].children[0].categoryId === '6028', tree.json.tree);
+    const catR = await call('customer', 'GET', '/api/ebay/research/category?categoryId=6028&name=' + encodeURIComponent('Parts & Accessories'));
+    check('pro categories: category research reuses the aggregates machinery',
+      catR.status === 200 && catR.json.aggregates.activeCount === 2 && catR.json.cached === false, catR.json.aggregates);
+
+    // ---- Title / SEO analyzer ----
+    const badTitle = await call('customer', 'POST', '/api/ebay/research/analyze-title', { title: 'LED HEADLIGHT BULBS 9005 HB3 SUPER BRIGHT WHITE LIGHT BULBS BULBS', keyword: 'LED Headlight Bulbs' });
+    check('pro analyzer: stuffed ALL-CAPS title scores low with issues + a cleaned suggestion',
+      badTitle.json.analysis.score <= 65 && badTitle.json.analysis.issues.length >= 2 && !!badTitle.json.analysis.suggestion
+      && !/SUPER BRIGHT/.test(badTitle.json.analysis.suggestion), badTitle.json.analysis);
+    const goodTitle = await call('customer', 'POST', '/api/ebay/research/analyze-title', { title: 'LED Headlight Bulbs 9005 HB3 for Honda Accord 2015 2016 2017 High Beam 6000K White LED Conversion Kit Pair', keyword: 'LED Headlight Bulbs' });
+    check('pro analyzer: fitment-rich title scores high (year + make + part number signals)',
+      goodTitle.json.analysis.score >= 80 && goodTitle.json.analysis.score > badTitle.json.analysis.score, goodTitle.json.analysis);
+    const titleHist = await call('customer', 'GET', '/api/ebay/research/analyses');
+    check('pro analyzer: analyses are stored in history', titleHist.json.items.length >= 2, titleHist.json.items && titleHist.json.items.length);
+
+    // ---- CSV bulk import + bulk actions ----
+    const csvText = 'title,price,quantity,image_url,Brand\n"CSV Widget, Deluxe",19.99,3,https://i.ebayimg.com/images/g/abc/s-l1600.jpg,ACME\nBroken Row,notanumber,2,,\n';
+    const csvRes = await fetch(`http://127.0.0.1:${appPort}/api/ebay/listings/import-csv`, {
+      method: 'POST', headers: { 'Content-Type': 'text/csv', Cookie: cookies.customer }, body: csvText,
+    });
+    const csvJson = await csvRes.clone().json().catch(async (e) => { throw new Error(`CSV import response was not JSON (status ${csvRes.status}): ${(await csvRes.text()).slice(0, 200)}`); });
+    check('pro csv: valid row imported as a draft (price 1999, extra column became a specific), bad row reported with its row number',
+      csvRes.status === 201 && csvJson.created === 1 && csvJson.items[0].priceCents === 1999
+      && csvJson.items[0].aspects.Brand[0] === 'ACME' && csvJson.errors.length === 1 && csvJson.errors[0].row === 3, csvJson);
+    const csvDraftId = csvJson.items[0].id;
+    const bulkAdj = await call('customer', 'POST', '/api/ebay/listings/bulk', { ids: [csvDraftId], action: 'price-adjust', mode: 'pct', amount: 10 });
+    check('pro bulk: price adjust +10% (1999 → 2199)',
+      bulkAdj.json.results[0].ok === true && bulkAdj.json.results[0].priceCents === 2199, bulkAdj.json.results);
+    const bulkQty = await call('customer', 'POST', '/api/ebay/listings/bulk', { ids: [csvDraftId], action: 'set-quantity', quantity: 7 });
+    const afterBulk = await call('customer', 'GET', `/api/ebay/listings/${csvDraftId}`);
+    check('pro bulk: quantity set lands on the draft',
+      bulkQty.json.results[0].ok === true && afterBulk.json.item.quantity === 7, afterBulk.json.item);
+    const bulkDelLive = await call('customer', 'POST', '/api/ebay/listings/bulk', { ids: [draftId], action: 'delete' });
+    check('pro bulk: deleting a LIVE listing is refused per-item',
+      bulkDelLive.json.results[0].ok === false && /Live listings/.test(bulkDelLive.json.results[0].error), bulkDelLive.json.results);
+
+    // ---- Store sync, orders, tracking, dashboard ----
+    const proSync = await call('customer', 'POST', '/api/ebay/store/sync', {});
+    check('pro store sync: offers pulled + counted (2 total, 1 live, 1 ended)',
+      proSync.status === 200 && proSync.json.summary.total === 2 && proSync.json.summary.live === 1 && proSync.json.summary.ended === 1, proSync.json);
+    const storeList = await call('customer', 'GET', '/api/ebay/store/listings');
+    check('pro store listings: titles joined from inventory items, listing URL built',
+      storeList.json.items.length === 2 && storeList.json.items[0].title === 'Stub Store Widget'
+      && storeList.json.items[0].listingUrl === 'https://www.ebay.com/itm/111222333444', storeList.json.items);
+    ebayOrdersScope = false;
+    const ordScope = await call('customer', 'GET', '/api/ebay/orders?days=30');
+    check('pro orders: missing fulfilment scope → honest scope-missing state (200, not an error)',
+      ordScope.status === 200 && ordScope.json.scopeMissing === true && /scope/.test(ordScope.json.note), ordScope.json);
+    ebayOrdersScope = true;
+    const ord = await call('customer', 'GET', '/api/ebay/orders?days=30');
+    check('pro orders: parsed + stored (buyer masked, total 4599)',
+      ord.json.scopeMissing === false && ord.json.items.length === 1 && ord.json.items[0].orderId === '12-34567-89012'
+      && ord.json.items[0].buyerMasked === 'bu***' && ord.json.items[0].totalCents === 4599, ord.json.items);
+    const trkNo = await call('customer', 'POST', '/api/ebay/orders/12-34567-89012/tracking', { carrier: 'USPS', trackingNumber: '9400111899223456789012' });
+    check('pro orders: tracking upload refused without explicit confirm', trkNo.status === 400, trkNo.status);
+    const trk = await call('customer', 'POST', '/api/ebay/orders/12-34567-89012/tracking', { carrier: 'USPS', trackingNumber: '9400111899223456789012', confirm: true });
+    check('pro orders: tracking upload with confirm reaches eBay (fulfillment id returned)',
+      trk.status === 200 && trk.json.fulfillmentId === 'FUL-1', trk.json);
+    const dash = await call('customer', 'GET', '/api/ebay/store/dashboard');
+    check('pro dashboard: KPIs from synced data (1 live, listed value 10000, 1 order / 4599 revenue in 30d)',
+      dash.json.liveListings === 1 && dash.json.listedValueCents === 10000 && dash.json.orders30d === 1 && dash.json.revenue30dCents === 4599, dash.json);
+
+    // ---- Relist queue ----
+    const relPub = await call('customer', 'POST', '/api/ebay/store/relist', { offerId: 'STORE-OFFER-1' });
+    check('pro relist: a PUBLISHED offer cannot be relisted', relPub.status === 400, relPub.status);
+    const rel = await call('customer', 'POST', '/api/ebay/store/relist', { offerId: 'STORE-OFFER-2' });
+    check('pro relist: an ENDED offer becomes a fresh draft copy (never auto-published)',
+      rel.status === 201 && rel.json.item.sourceType === 'relist' && rel.json.item.status === 'draft' && rel.json.item.title === 'Stub Ended Widget', rel.json.item);
+
+    // ---- Repricing: rules + manual runs + log ----
+    const rule = await call('customer', 'POST', '/api/ebay/reprice-rules', { scope: 'store', floorCents: 1500, undercutType: 'pct', undercutValue: 1, enabled: true });
+    check('pro reprice: store rule created', rule.status === 201 && rule.json.item.scope === 'store' && rule.json.item.floorCents === 1500, rule.json);
+    const run1 = await call('customer', 'POST', '/api/ebay/reprice-rules/run', {});
+    const run1Mine = (run1.json.results || []).filter((x) => x.listingId === draftId);
+    check('pro repricer: undercuts the cheapest competitor within the floor (2999 → 2425) and pushes it to eBay',
+      run1Mine.length === 1 && run1Mine[0].action === 'updated' && run1Mine[0].newPriceCents === 2425
+      && !!lastEbayBulkPrice && lastEbayBulkPrice.requests[0].offers[0].price.value === '24.25', run1Mine);
+    const ruleUpd = await call('customer', 'PUT', `/api/ebay/reprice-rules/${rule.json.item.id}`, { floorCents: 2900 });
+    check('pro reprice: rule floor updated', ruleUpd.json.item.floorCents === 2900, ruleUpd.json.item);
+    const run2 = await call('customer', 'POST', '/api/ebay/reprice-rules/run', {});
+    const run2Mine = (run2.json.results || []).filter((x) => x.listingId === draftId);
+    check('pro repricer: the floor price wins — no update when the target would sit at/above the current price',
+      run2Mine.length === 1 && run2Mine[0].action === 'skipped', run2Mine);
+    await call('customer', 'PUT', `/api/ebay/listings/${draftId}`, { priceCents: 2000 });
+    const run3 = await call('customer', 'POST', '/api/ebay/reprice-rules/run', {});
+    const run3Mine = (run3.json.results || []).filter((x) => x.listingId === draftId);
+    check('pro repricer: already the cheapest → skipped, never raised',
+      run3Mine.length === 1 && run3Mine[0].action === 'skipped' && /cheapest/.test(run3Mine[0].message || ''), run3Mine);
+    const rlog = await call('customer', 'GET', '/api/ebay/reprice-log');
+    check('pro repricer: every run decision is logged',
+      rlog.json.items.filter((x) => x.listingId === draftId).length >= 3, rlog.json.items && rlog.json.items.length);
+
+    // ---- Bulk publish gating ----
+    const bpDraft = await call('customer', 'POST', '/api/ebay/listings', { sourceType: 'manual', title: 'Bulk Publish Widget' });
+    const bpPrev = await call('customer', 'POST', '/api/ebay/listings/bulk-publish/preview', { ids: [bpDraft.json.item.id] });
+    check('pro bulk publish: preview lists the listing as NOT ready with its gate reasons',
+      bpPrev.json.readyCount === 0 && bpPrev.json.preview[0].ready === false && bpPrev.json.preview[0].reasons.length >= 1, bpPrev.json);
+    const bpNoConfirm = await call('customer', 'POST', '/api/ebay/listings/bulk-publish', { ids: [bpDraft.json.item.id] });
+    check('pro bulk publish: refused without the batch confirmation',
+      bpNoConfirm.status === 400 && bpNoConfirm.json.code === 'EBAY_BATCH_CONFIRM_REQUIRED', bpNoConfirm.json);
+    await call('customer', 'PUT', `/api/ebay/listings/${bpDraft.json.item.id}`, { title: 'Bulk Publish Widget Pro', categoryId: '33708', categoryName: 'Headlight Bulbs', priceCents: 5000, images: [{ type: 'url', url: 'https://i.ebayimg.com/images/g/bp/s-l1600.jpg' }], fulfillmentPolicyId: 'FP-1', paymentPolicyId: 'PP-1', returnPolicyId: 'RP-1' });
+    await call('customer', 'POST', `/api/ebay/listings/${bpDraft.json.item.id}/preview-confirm`, {});
+    const bpPrev2 = await call('customer', 'POST', '/api/ebay/listings/bulk-publish/preview', { ids: [bpDraft.json.item.id] });
+    check('pro bulk publish: a complete, preview-confirmed draft shows ready in the batch preview',
+      bpPrev2.json.readyCount === 1 && bpPrev2.json.preview[0].ready === true, bpPrev2.json);
+    const bpGo = await call('customer', 'POST', '/api/ebay/listings/bulk-publish', { ids: [bpDraft.json.item.id], confirm: true });
+    check('pro bulk publish: confirmed batch publishes through the same gates → live',
+      bpGo.json.results[0].ok === true && bpGo.json.results[0].item.status === 'live', bpGo.json.results);
+
+    // ---- Admin Pro view + schema tables ----
+    const admPro = await call('admin', 'GET', '/api/admin/ebay');
+    check('pro admin: eBay Pro stats + repricer log visible to admin',
+      admPro.json.pro.researchSnapshots >= 2 && admPro.json.pro.storeOffers === 2 && admPro.json.pro.orders === 1
+      && Array.isArray(admPro.json.repriceLog) && admPro.json.repriceLog.length >= 1, admPro.json.pro);
+    const admDb3 = await call('admin', 'GET', '/api/admin/database');
+    check('pro admin: database lists the new Pro tables with real counts',
+      admDb3.json.tables.ebay_store_offers === 2 && admDb3.json.tables.ebay_orders === 1 && admDb3.json.tables.ebay_research_snapshots >= 2, admDb3.json.tables);
+
+    // ---- Pro cleanup: delete the scratch drafts this section made ----
+    await call('customer', 'POST', '/api/ebay/listings/bulk', { ids: [csvDraftId, rel.json.item.id], action: 'delete' });
+    }
 
     // ---- history store/load against a throwaway DB ----
     const Database = require('libsql');

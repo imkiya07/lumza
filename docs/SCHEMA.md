@@ -315,7 +315,57 @@ comparison for the ASIN and prefills the draft with the SEO-generated
 title, the product image, and the eBay sold median as the suggested
 price, recording `source_type = 'arbitrage'` and `source_ref = ASIN`.
 It is an ordinary draft from there — the publish gates above apply
-unchanged.
+unchanged. Draft `source_type` also includes `import` (CSV bulk
+import) and `relist` (a copy of an ended synced offer).
+
+## eBay Pro suite — Research Pro + Selling Pro (`#/app/ebay-pro`)
+
+### `ebay_research_snapshots` — one row per research run
+`id` INTEGER PK · `owner_id` → `users(id)` · `keyword` · `active_count`
+(Browse total) · `median_active_cents` / `price_min_cents` /
+`price_max_cents` (over the sampled listings) · `sold_median_cents` /
+`sold_avg_cents` / `sold_count` / `sold_source` (`marketplace_insights`
+| `ebay_sold_pages` — the label travels with the numbers) ·
+`sell_through_pct` REAL (estimate: sold ÷ (sold + active)) ·
+`top_sellers_json` (top sellers by sold quantity on sampled listings) ·
+`created_at`. The trend view charts a keyword's snapshots over time.
+
+### `ebay_title_analyses` — SEO analyzer history
+`id` · `owner_id` → `users(id)` · `title` · `keyword` (target, nullable) ·
+`score` (0–100) · `breakdown_json` (per-band scores: length, keyword
+placement, ALL-CAPS, stuffing, Motors fitment, structure) ·
+`issues_json` · `suggestion` (buildSeoTitle output) · `created_at`.
+
+### `ebay_store_offers` — synced offers of the connected store
+Store-level (the connection is one store), keyed by `offer_id` PK:
+`sku` · `title` / `image_url` (joined from the Sell Inventory item) ·
+`price_cents` / `currency` · `quantity` · `status` (`PUBLISHED` |
+`UNPUBLISHED` | `ENDED`) · `listing_id` / `listing_url` ·
+`marketplace_id` · `synced_at`. The last sync is stamped in
+`app_settings` 'ebay_store_sync' (`{ at, offers }`). Ended offers are
+the relist queue; "relist" copies one into a fresh `ebay_listings`
+draft — never auto-publishes.
+
+### `ebay_orders` — synced Sell Fulfillment orders
+Store-level, keyed by `order_id` PK: `ebay_created_at` (ISO) ·
+`buyer_masked` (first two characters + `***` — full buyer usernames
+are never stored) · `total_cents` / `currency` · `fulfillment_status` ·
+`payment_status` · `items_json` (line items with eBay line-item IDs,
+needed for tracking upload) · `synced_at`. Reading orders needs the
+`sell.fulfillment` OAuth scope; without it the API answers with an
+honest scope-missing state and only previously synced orders show.
+
+### `ebay_reprice_rules` / `ebay_reprice_log` — manual repricer
+Rules: `id` · `owner_id` → `users(id)` · `scope` (`store` | `listing`) ·
+`listing_id` (for per-listing rules) · `floor_cents` ·
+`undercut_type` (`pct` | `fixed`) · `undercut_value` (percent, or
+cents for `fixed`) · `enabled` · timestamps. Log: `id` · `owner_id` ·
+`listing_id` / `sku` · `action` (`updated` | `skipped` | `error`) ·
+`old_price_cents` / `new_price_cents` · `competitor_price_cents` /
+`competitor_count` · `message` · `created_at`. The repricer runs ONLY
+on an explicit "Run repricer now" — there is no background job
+(Render free sleeps); the floor price always wins and a listing that
+is already cheapest is skipped, never raised.
 
 ## Foreign keys & integrity
 
@@ -325,7 +375,8 @@ Foreign keys are declared where the model implies them
 UNIQUE constraints listed above. SQLite foreign-key *enforcement* is
 not switched on; cascading is explicit in code instead — deleting a
 customer deletes their watchlist, arbitrage watch rows, arbitrage
-manual prices, eBay listing drafts, tracked ASINs, search calls, code
+manual prices, eBay listing drafts, eBay research snapshots, title
+analyses, reprice rules and log, tracked ASINs, search calls, code
 redemptions and sessions first (`DELETE /api/admin/customers/:id`). Snapshot tables
 (`asin_snapshots`, `offer_snapshots`) deliberately have **no** user
 FK: they are marketplace facts that outlive any one customer's
