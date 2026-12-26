@@ -123,6 +123,19 @@ function providerConfigured(id) {
 function unavailableBox() {
   return `<div class="notice">This feature is temporarily unavailable right now. Please try again later.</div>`;
 }
+/* eBay pages: the server names the real blocker — developer keys not
+ * configured, the client's store not connected, or an eBay API
+ * failure — so render that specific message in a notice banner
+ * instead of the generic "temporarily unavailable". Any other error
+ * (a true 500) keeps the standard error box. */
+const EBAY_ERROR_CODES = ['EBAY_KEYS_NOT_CONFIGURED', 'EBAY_STORE_NOT_CONNECTED', 'EBAY_API_ERROR'];
+function ebayErrBox(err) {
+  if (err && EBAY_ERROR_CODES.includes(err.code)) return `<div class="notice">${esc(err.message || err)}</div>`;
+  return errBox(err);
+}
+function ebayKeysBox() {
+  return `<div class="notice">eBay research is not switched on yet — the admin still needs to add the eBay developer Cert ID in Admin → Providers.</div>`;
+}
 
 /* MarketLens nav groups for the app sidebar (Phase 1). */
 const SIDEBAR_GROUPS = [
@@ -1485,7 +1498,7 @@ async function ebayPage() {
     const box = $('#ebConn');
     try {
       status = await api('/api/ebay/status');
-      if (!status.keysConfigured) { box.innerHTML = unavailableBox(); return; }
+      if (!status.keysConfigured) { box.innerHTML = ebayKeysBox(); return; }
       const c = status.connection || {};
       if (!c.connected) {
         box.innerHTML = `<div class="card"><h3 style="margin-top:0">Client store: not connected</h3>
@@ -1501,14 +1514,14 @@ async function ebayPage() {
               <div class="f"><label>&nbsp;</label><button class="btn small" id="ebCopy" type="button">Copy link</button></div></div>
               <p class="small muted">After the client grants access, reload this page — the store will show as connected.</p>`;
             $('#ebCopy').addEventListener('click', () => { const i = $('#ebLink'); i.select(); document.execCommand('copy'); $('#ebCopy').textContent = 'Copied ✓'; });
-          } catch (e) { out.innerHTML = errBox(e); }
+          } catch (e) { out.innerHTML = ebayErrBox(e); }
         });
       } else {
         box.innerHTML = `<div class="card"><h3 style="margin-top:0">Client store: <span class="badge up">connected</span></h3>
           <p class="small">eBay account: <b>${esc(c.username || '—')}</b> · connected ${esc(String(c.connectedAt || '').slice(0, 16).replace('T', ' '))} · ${esc(c.env || 'production')}</p>
           <p class="small muted">Publishing sends listings to this account. Disconnecting is done by the admin (Admin → eBay).</p></div>`;
       }
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
 
   /* ------------------------------- research ------------------------------- */
@@ -1550,7 +1563,7 @@ async function ebayPage() {
           openBuilder(created.item.id);
         } catch (err) { alert(err.message); btn.disabled = false; }
       }));
-    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+    } catch (err) { box.innerHTML = ebayErrBox(err); }
   });
 
   /* ------------------------------- listings ------------------------------- */
@@ -1587,7 +1600,7 @@ async function ebayPage() {
         try { await api(`/api/ebay/listings/${btn.getAttribute('data-ebdel')}`, { method: 'DELETE' }); if (current && current.id === Number(btn.getAttribute('data-ebdel'))) { current = null; $('#ebBuilder').innerHTML = ''; } loadListings(); }
         catch (e) { alert(e.message); }
       }));
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
   $('#ebNew').addEventListener('click', async () => {
     try {
@@ -1674,7 +1687,7 @@ async function ebayPage() {
       wireBuilder();
       if (policies) fillPolicies();
       wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } catch (e) { wrap.innerHTML = errBox(e); }
+    } catch (e) { wrap.innerHTML = ebayErrBox(e); }
   }
   function renderImages() {
     const box = $('#ebImgs');
@@ -1709,11 +1722,11 @@ async function ebayPage() {
         $('#ebTitle').value = r.title;
         $('#ebTitleCount').textContent = r.length;
         out().innerHTML = '<div class="ok">SEO title generated — review it, then Save draft.</div>';
-      } catch (e) { out().innerHTML = errBox(e); }
+      } catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebCatSuggest').addEventListener('click', async () => {
       const q = $('#ebTitle').value.trim() || $('#ebKeyword').value.trim();
-      if (!q) { out().innerHTML = errBox(new Error('Enter a title or keyword first.')); return; }
+      if (!q) { out().innerHTML = ebayErrBox(new Error('Enter a title or keyword first.')); return; }
       try {
         const r = await api(`/api/ebay/research/categories?q=${encodeURIComponent(q)}`);
         $('#ebCatOut').innerHTML = (r.categories || []).length
@@ -1724,22 +1737,22 @@ async function ebayPage() {
           $('#ebCatId').value = c.categoryId;
           $('#ebCatName').value = c.categoryName;
         }));
-      } catch (e) { out().innerHTML = errBox(e); }
+      } catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebLoadAspects').addEventListener('click', async () => {
       const catId = $('#ebCatId').value.trim();
-      if (!catId) { out().innerHTML = errBox(new Error('Choose a category first.')); return; }
+      if (!catId) { out().innerHTML = ebayErrBox(new Error('Choose a category first.')); return; }
       try {
         const r = await api(`/api/ebay/research/aspects?categoryId=${encodeURIComponent(catId)}`);
         $('#ebAspects').innerHTML = aspectInputs(collectAspects(), r.aspects);
-      } catch (e) { out().innerHTML = errBox(e); }
+      } catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebDescTpl').addEventListener('click', async () => {
       try {
         await saveDraft(true);
         const r = await api(`/api/ebay/listings/${current.id}/description-template`, { method: 'POST', body: '{}' });
         $('#ebDesc').value = r.description;
-      } catch (e) { out().innerHTML = errBox(e); }
+      } catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebImgAdd').addEventListener('click', async () => {
       const url = $('#ebImgUrl').value.trim();
@@ -1747,7 +1760,7 @@ async function ebayPage() {
       try {
         const r = await api(`/api/ebay/listings/${current.id}/images`, { method: 'POST', body: JSON.stringify({ url }) });
         current = r.item; $('#ebImgUrl').value = ''; renderImages();
-      } catch (e) { out().innerHTML = errBox(e); }
+      } catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebImgFile').addEventListener('change', async (e) => {
       const file = e.target.files[0];
@@ -1758,7 +1771,7 @@ async function ebayPage() {
           const dataBase64 = String(reader.result).split(',')[1] || '';
           const r = await api(`/api/ebay/listings/${current.id}/images/upload`, { method: 'POST', body: JSON.stringify({ filename: file.name, contentType: file.type, dataBase64 }) });
           current = r.item; renderImages();
-        } catch (err) { out().innerHTML = errBox(err); }
+        } catch (err) { out().innerHTML = ebayErrBox(err); }
       };
       reader.readAsDataURL(file);
     });
@@ -1768,15 +1781,15 @@ async function ebayPage() {
         policies = r.policies;
         fillPolicies();
         out().innerHTML = '<div class="ok">Policies loaded from the connected account.</div>';
-      } catch (e) { out().innerHTML = errBox(e); }
+      } catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebSave').addEventListener('click', async () => {
       try { await saveDraft(false); out().innerHTML = '<div class="ok">Draft saved.</div>'; loadListings(); }
-      catch (e) { out().innerHTML = errBox(e); }
+      catch (e) { out().innerHTML = ebayErrBox(e); }
     });
     $('#ebPreviewBtn').addEventListener('click', async () => {
       try { await saveDraft(false); renderPreview(); }
-      catch (e) { out().innerHTML = errBox(e); }
+      catch (e) { out().innerHTML = ebayErrBox(e); }
     });
   }
   async function saveDraft(silent) {
@@ -1824,7 +1837,7 @@ async function ebayPage() {
         const r = await api(`/api/ebay/listings/${it.id}/preview-confirm`, { method: 'POST', body: '{}' });
         current = r.item;
         renderPreview();
-      } catch (e) { $('#ebPubOut').innerHTML = errBox(e); }
+      } catch (e) { $('#ebPubOut').innerHTML = ebayErrBox(e); }
     });
     $('#ebPublish').addEventListener('click', async () => {
       if (!confirm(`Publish “${it.title}” to the client's eBay store now?`)) return;
@@ -1837,7 +1850,7 @@ async function ebayPage() {
           + (r.warnings && r.warnings.length ? `<div class="notice">${r.warnings.map(esc).join('<br>')}</div>` : '');
         loadListings();
         loadConn();
-      } catch (e) { pubOut.innerHTML = errBox(e); }
+      } catch (e) { pubOut.innerHTML = ebayErrBox(e); }
     });
   }
 
@@ -1942,9 +1955,9 @@ async function ebayProPage() {
           const r = await api('/api/ebay/store/sync', { method: 'POST', body: '{}' });
           out.innerHTML = `<div class="ok">Synced ${num(r.summary.total)} offers (${num(r.summary.live)} live, ${num(r.summary.ended)} ended).</div>`;
           loadDash(); loadStore();
-        } catch (e) { out.innerHTML = errBox(e); }
+        } catch (e) { out.innerHTML = ebayErrBox(e); }
       });
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
 
   /* --------------------------- keyword research -------------------------- */
@@ -1969,7 +1982,7 @@ async function ebayProPage() {
         + aggHtml(r.aggregates, r.sold, r.sellThroughPct) + topSellersHtml(r.aggregates)
         + `<p class="small muted">This run was saved as a research snapshot for the trend view.</p>`;
       loadTrend(q);
-    } catch (err) { box.innerHTML = errBox(err); }
+    } catch (err) { box.innerHTML = ebayErrBox(err); }
   });
 
   /* ------------------------- competitor research ------------------------- */
@@ -1987,7 +2000,7 @@ async function ebayProPage() {
       box.innerHTML = aggHtml(r.aggregates, null, null) + topSellersHtml(r.aggregates)
         + (r.items && r.items.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Listing</th><th>Seller</th><th class="num">Price</th><th class="num">Sold</th></tr></thead><tbody>
           ${r.items.slice(0, 30).map((it) => `<tr><td><b>${esc(it.title)}</b></td><td>${esc(it.seller || '—')}</td><td class="num">${money(it.priceCents)}</td><td class="num">${it.soldQuantity != null ? num(it.soldQuantity) : '—'}</td></tr>`).join('')}</tbody></table></div>` : '<p>No listings found.</p>');
-    } catch (err) { box.innerHTML = errBox(err); }
+    } catch (err) { box.innerHTML = ebayErrBox(err); }
   });
 
   /* --------------------------- category explorer ------------------------- */
@@ -2006,9 +2019,9 @@ async function ebayProPage() {
         try {
           const cr = await api(`/api/ebay/research/category?categoryId=${encodeURIComponent(btn.getAttribute('data-cat'))}&name=${encodeURIComponent(btn.getAttribute('data-name'))}`);
           res.innerHTML = `<h4>${esc(cr.name)}${cr.cached ? ' <span class="badge">cached</span>' : ''}</h4>` + aggHtml(cr.aggregates, cr.sold, cr.sellThroughPct) + topSellersHtml(cr.aggregates);
-        } catch (err) { res.innerHTML = errBox(err); }
+        } catch (err) { res.innerHTML = ebayErrBox(err); }
       }));
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   });
 
   /* ----------------------------- title analyzer -------------------------- */
@@ -2035,7 +2048,7 @@ async function ebayProPage() {
         ${a.issues && a.issues.length ? `<ul>${a.issues.map((i) => `<li class="small">${esc(i)}</li>`).join('')}</ul>` : '<p class="small">No issues found.</p>'}
         ${a.suggestion ? `<p class="small">Suggested title: <b>${esc(a.suggestion)}</b></p>` : ''}`;
       loadTitleHist();
-    } catch (err) { box.innerHTML = errBox(err); }
+    } catch (err) { box.innerHTML = ebayErrBox(err); }
   });
   loadTitleHist();
 
@@ -2051,7 +2064,7 @@ async function ebayProPage() {
       box.innerHTML = `<div class="ok">Imported ${num(r.created)} drafts.</div>`
         + (r.errors && r.errors.length ? `<div class="err">Rows with problems:<br>${r.errors.map((x) => `Row ${x.row}: ${esc(x.message)}`).join('<br>')}</div>` : '');
       loadBulkList();
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   });
   async function loadBulkList() {
     const box = $('#proBulkList');
@@ -2083,7 +2096,7 @@ async function ebayProPage() {
           out.innerHTML = `<div class="ok">Applied to ${rr.results.length - bad.length} of ${rr.results.length} listings.</div>`
             + (bad.length ? `<div class="err">${bad.map((x) => `#${x.id}: ${esc(x.error)}`).join('<br>')}</div>` : '');
           loadBulkList();
-        } catch (err) { out.innerHTML = errBox(err); }
+        } catch (err) { out.innerHTML = ebayErrBox(err); }
       });
       $('#proBulkPub').addEventListener('click', async () => {
         const out = $('#proBulkPubOut');
@@ -2105,11 +2118,11 @@ async function ebayProPage() {
               out.innerHTML = `<div class="ok">Published ${okN} of ${rr.results.length} listings.</div>`
                 + rr.results.filter((x) => !x.ok).map((x) => `<div class="err">#${x.id}: ${esc(x.error || 'failed')}</div>`).join('');
               loadBulkList();
-            } catch (err) { out.innerHTML = errBox(err); }
+            } catch (err) { out.innerHTML = ebayErrBox(err); }
           });
-        } catch (err) { out.innerHTML = errBox(err); }
+        } catch (err) { out.innerHTML = ebayErrBox(err); }
       });
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
   loadBulkList();
 
@@ -2132,7 +2145,7 @@ async function ebayProPage() {
           loadBulkList();
         } catch (e) { btn.textContent = 'Failed — retry'; btn.disabled = false; }
       }));
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
   loadStore();
 
@@ -2157,7 +2170,7 @@ async function ebayProPage() {
           f.innerHTML = '<span class="badge up">tracking uploaded ✓</span>';
         } catch (e) { alert(e.message || 'Tracking upload failed.'); }
       }));
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
   loadOrders();
 
@@ -2175,7 +2188,7 @@ async function ebayProPage() {
         try { await api(`/api/ebay/reprice-rules/${btn.getAttribute('data-ruledel')}`, { method: 'DELETE' }); loadRules(); }
         catch (e) { alert(e.message || 'Delete failed.'); }
       }));
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
   async function loadLog() {
     const box = $('#proLog');
@@ -2185,7 +2198,7 @@ async function ebayProPage() {
         ${r.items.map((x) => `<tr><td class="small">${esc(String(x.createdAt || '').slice(0, 16).replace('T', ' '))}</td><td>#${x.listingId || '—'} ${esc(x.sku || '')}</td><td>${esc(x.action)}</td>
           <td class="num">${x.oldPriceCents != null ? money(x.oldPriceCents) : '—'}${x.newPriceCents != null ? ` → ${money(x.newPriceCents)}` : ''}</td><td class="small">${esc(x.message || '')}</td></tr>`).join('')}</tbody></table></div>`
         : '<p class="muted">No repricer runs yet.</p>';
-    } catch (e) { box.innerHTML = errBox(e); }
+    } catch (e) { box.innerHTML = ebayErrBox(e); }
   }
   $('#proRule').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2210,7 +2223,7 @@ async function ebayProPage() {
       const upd = r.results.filter((x) => x.action === 'updated').length;
       out.innerHTML = `<div class="ok">Run complete: ${num(upd)} price update(s), ${num(r.results.length - upd)} skipped/failed — every decision is in the log below.</div>`;
       loadLog(); loadDash();
-    } catch (e) { out.innerHTML = errBox(e); }
+    } catch (e) { out.innerHTML = ebayErrBox(e); }
   });
   loadDash();
   loadRules();

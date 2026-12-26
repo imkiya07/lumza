@@ -1388,6 +1388,25 @@ function ebayKeys() {
   const cfg = PROVIDER_CFG.ebay || {};
   return providersLib.isConfigured(def, cfg) ? { def, cfg } : null;
 }
+/* eBay error states — distinct and honest, never the generic
+ * "temporarily unavailable": public research needs ONLY the developer
+ * keys (an application token); store features additionally need the
+ * client's OAuth connection. Each failure names its real cause. */
+const EBAY_KEYS_MESSAGE = 'eBay research is not switched on yet — the admin still needs to add the eBay developer Cert ID in Admin → Providers.';
+const EBAY_STORE_MESSAGE = "The client's eBay store is not connected yet — research still works without it, but store features (publishing, store sync, orders and repricing) need the client to connect their store first.";
+function ebayKeysMissing(res) {
+  return res.status(503).json({ error: EBAY_KEYS_MESSAGE, code: 'EBAY_KEYS_NOT_CONFIGURED' });
+}
+function ebayStoreMissing(res, status) {
+  return res.status(status || 503).json({ error: EBAY_STORE_MESSAGE, code: 'EBAY_STORE_NOT_CONNECTED' });
+}
+function ebayApiFailure(res, e, fallback) {
+  return res.status(502).json({
+    error: (e && e.message) || fallback || 'eBay request failed.',
+    code: 'EBAY_API_ERROR',
+    upstreamStatus: (e && e.status) || null,
+  });
+}
 const loadEbayConn = () => ebayLib.loadConnection(db);
 const persistEbayConn = (conn) => ebayLib.saveConnection(db, conn);
 const EBAY_IMG_DIR = path.join(DATA_DIR, 'ebay-images');
@@ -1483,7 +1502,7 @@ app.get('/api/ebay/research/search', requireCustomer, async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ error: 'Enter a keyword to research.' });
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   let items = [];
   let total = 0;
   let browseError = null;
@@ -1522,24 +1541,25 @@ app.get('/api/ebay/research/categories', requireCustomer, async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ error: 'Enter a keyword.' });
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   try {
     res.json({ categories: await ebayLib.categorySuggestions(keys.cfg, q) });
-  } catch (e) { res.status(502).json({ error: e.message || 'Category suggestions failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Category suggestions failed.'); }
 });
 app.get('/api/ebay/research/aspects', requireCustomer, async (req, res) => {
   const categoryId = String(req.query.categoryId || '').trim();
   if (!categoryId) return res.status(400).json({ error: 'A category ID is required.' });
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   try {
     res.json({ aspects: await ebayLib.categoryAspects(keys.cfg, categoryId) });
-  } catch (e) { res.status(502).json({ error: e.message || 'Item specifics lookup failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Item specifics lookup failed.'); }
 });
 /* --------------------- Research Pro (ZIK-style) -------------------------- */
 app.get('/api/ebay/research/trend', requireCustomer, (req, res) => {
   const keyword = String(req.query.keyword || '').trim();
   if (!keyword) return res.status(400).json({ error: 'Enter a keyword.' });
+  if (!ebayKeys()) return ebayKeysMissing(res);
   res.json({ keyword, snapshots: ebayLib.listSnapshots(db, req.user.id, keyword) });
 });
 app.get('/api/ebay/research/seller', requireCustomer, async (req, res) => {
@@ -1547,7 +1567,7 @@ app.get('/api/ebay/research/seller', requireCustomer, async (req, res) => {
   const keyword = String(req.query.keyword || '').trim();
   if (!username && !keyword) return res.status(400).json({ error: 'Enter a seller username or a keyword.' });
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   try {
     if (username) {
       /* A seller's active listings are public Browse data — no store
@@ -1558,14 +1578,14 @@ app.get('/api/ebay/research/seller', requireCustomer, async (req, res) => {
     const r = await ebayLib.browseSearch(keys.cfg, keyword, { limit: 50 });
     const aggregates = ebayLib.aggregateResearch(r.items, r.total);
     return res.json({ mode: 'keyword', keyword, items: r.items, total: r.total, aggregates, topSellers: aggregates.topSellers });
-  } catch (e) { return res.status(502).json({ error: e.message || 'Competitor research failed.' }); }
+  } catch (e) { return ebayApiFailure(res, e, 'Competitor research failed.'); }
 });
 app.get('/api/ebay/research/category-tree', requireCustomer, async (req, res) => {
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   try {
     res.json({ tree: await ebayLib.categoryTree(keys.cfg) });
-  } catch (e) { res.status(502).json({ error: e.message || 'Category tree failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Category tree failed.'); }
 });
 /* Category aggregates reuse the keyword-research machinery scoped to
  * the category; results are cached briefly (the trend snapshot is
@@ -1576,7 +1596,7 @@ app.get('/api/ebay/research/category', requireCustomer, async (req, res) => {
   const name = String(req.query.name || '').trim();
   if (!categoryId || !name) return res.status(400).json({ error: 'A category ID and name are required.' });
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   const cacheKey = `${categoryId}|${name.toLowerCase()}`;
   const hit = ebayCategoryCache.get(cacheKey);
   if (hit && Date.now() - hit.at < 10 * 60000) return res.json({ ...hit.data, cached: true });
@@ -1598,7 +1618,7 @@ app.get('/api/ebay/research/category', requireCustomer, async (req, res) => {
     const data = { categoryId, name, items: r.items, total: r.total, aggregates, sold, sellThroughPct };
     ebayCategoryCache.set(cacheKey, { at: Date.now(), data });
     res.json({ ...data, cached: false });
-  } catch (e) { res.status(502).json({ error: e.message || 'Category research failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Category research failed.'); }
 });
 app.post('/api/ebay/research/analyze-title', requireCustomer, (req, res) => {
   const b = req.body || {};
@@ -1615,13 +1635,13 @@ app.get('/api/ebay/research/analyses', requireCustomer, (req, res) => {
 
 app.get('/api/ebay/policies', requireCustomer, async (req, res) => {
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   const conn = loadEbayConn();
-  if (!conn) return res.status(409).json({ error: 'No client eBay account is connected yet.', code: 'EBAY_NOT_CONNECTED' });
+  if (!conn) return ebayStoreMissing(res, 409);
   try {
     const token = await ebayLib.getValidUserToken(keys.cfg, conn, persistEbayConn);
     res.json({ policies: await ebayLib.fetchPolicies(keys.cfg, token, EBAY_SETTINGS.marketplaceId) });
-  } catch (e) { res.status(502).json({ error: e.message || 'Could not load the account policies.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Could not load the account policies.'); }
 });
 
 /* ------------------------------- listings -------------------------------- */
@@ -1747,7 +1767,7 @@ app.post('/api/ebay/listings/:id/preview-confirm', requireCustomer, (req, res) =
 function ebayPublishGateAll(item, keys, conn) {
   const gates = [];
   if (!keys) gates.push({ error: 'eBay developer keys are not configured yet. Add them in Admin → Providers → eBay first.', code: 'EBAY_KEYS_MISSING' });
-  if (!conn) gates.push({ error: 'No client eBay account is connected yet. Send the client the authorization link first.', code: 'EBAY_NOT_CONNECTED' });
+  if (!conn) gates.push({ error: 'No client eBay account is connected yet. Send the client the authorization link first — research still works without the store connection.', code: 'EBAY_STORE_NOT_CONNECTED' });
   const missing = [];
   if (!item.title) missing.push('a title');
   if (!item.categoryId) missing.push('a category');
@@ -1810,7 +1830,7 @@ app.post('/api/ebay/listings/:id/sync', requireCustomer, async (req, res) => {
   const keys = ebayKeys();
   if (!keys) return res.status(400).json({ error: 'eBay developer keys are not configured yet.', code: 'EBAY_KEYS_MISSING' });
   const conn = loadEbayConn();
-  if (!conn) return res.status(400).json({ error: 'No client eBay account is connected yet.', code: 'EBAY_NOT_CONNECTED' });
+  if (!conn) return res.status(400).json({ error: EBAY_STORE_MESSAGE, code: 'EBAY_STORE_NOT_CONNECTED' });
   try {
     const r = await ebayLib.syncListing({ cfg: keys.cfg, conn, persist: persistEbayConn, draft: ebayLib.listingRowOut(row) });
     db.prepare(`UPDATE ebay_listings SET status = ?, listing_id = ?, listing_url = ?, last_synced_at = datetime('now') WHERE id = ? AND owner_id = ?`)
@@ -2325,9 +2345,9 @@ app.post('/api/ebay/listings/bulk-publish', requireCustomer, async (req, res) =>
 /* ------------------------- store sync + dashboard ------------------------ */
 app.post('/api/ebay/store/sync', requireCustomer, async (req, res) => {
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   const conn = loadEbayConn();
-  if (!conn) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!conn) return ebayStoreMissing(res);
   try {
     const token = await ebayLib.getValidUserToken(keys.cfg, conn, persistEbayConn);
     const offers = await ebayLib.fetchAllOffers(keys.cfg, token, 'EBAY_US');
@@ -2335,7 +2355,7 @@ app.post('/api/ebay/store/sync', requireCustomer, async (req, res) => {
     try { itemMap = await ebayLib.fetchInventoryItemMap(keys.cfg, token); } catch (e) { /* titles are best-effort */ }
     const summary = ebayLib.syncStoreOffers(db, offers, itemMap);
     res.json({ summary, syncedAt: new Date().toISOString() });
-  } catch (e) { res.status(502).json({ error: e.message || 'Store sync failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Store sync failed.'); }
 });
 app.get('/api/ebay/store/listings', requireCustomer, (req, res) => {
   const offers = ebayLib.listStoreOffers(db);
@@ -2446,9 +2466,9 @@ app.post('/api/ebay/orders/:orderId/tracking', requireCustomer, async (req, res)
   const trackingNumber = String(b.trackingNumber || '').trim();
   if (!carrier || !trackingNumber) return res.status(400).json({ error: 'A carrier and a tracking number are required.' });
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   const conn = loadEbayConn();
-  if (!conn) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!conn) return ebayStoreMissing(res);
   const orderId = String(req.params.orderId);
   try {
     const token = await ebayLib.getValidUserToken(keys.cfg, conn, persistEbayConn);
@@ -2460,7 +2480,7 @@ app.post('/api/ebay/orders/:orderId/tracking', requireCustomer, async (req, res)
     }
     const result = await ebayLib.createShippingFulfillment(keys.cfg, token, orderId, { lineItems, carrier, trackingNumber });
     res.json({ ok: true, fulfillmentId: result.fulfillmentId });
-  } catch (e) { res.status(502).json({ error: e.message || 'Tracking upload failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Tracking upload failed.'); }
 });
 
 /* ------------------------------- repricing ------------------------------- */
@@ -2485,13 +2505,13 @@ app.delete('/api/ebay/reprice-rules/:id', requireCustomer, (req, res) => {
 });
 app.post('/api/ebay/reprice-rules/run', requireCustomer, async (req, res) => {
   const keys = ebayKeys();
-  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!keys) return ebayKeysMissing(res);
   const conn = loadEbayConn();
-  if (!conn) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  if (!conn) return ebayStoreMissing(res);
   try {
     const results = await ebayLib.runRepricer({ db, cfg: keys.cfg, conn, persist: persistEbayConn, userId: req.user.id });
     res.json({ results, log: ebayLib.listRepriceLog(db, req.user.id, 50) });
-  } catch (e) { res.status(502).json({ error: e.message || 'Repricer run failed.' }); }
+  } catch (e) { ebayApiFailure(res, e, 'Repricer run failed.'); }
 });
 app.get('/api/ebay/reprice-log', requireCustomer, (req, res) => {
   res.json({ items: ebayLib.listRepriceLog(db, req.user.id, intOrNull(req.query.limit) || 50) });

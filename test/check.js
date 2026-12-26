@@ -1467,7 +1467,7 @@ async function main() {
       && !JSON.stringify(st0.json).includes(EBAY_CREDS.certId), st0.json);
     const ncPub = await call('customer', 'POST', `/api/ebay/listings/${preDraft.json.item.id}/publish`, {});
     check('publish refused: no client account connected',
-      ncPub.status === 400 && ncPub.json.code === 'EBAY_NOT_CONNECTED', ncPub.json);
+      ncPub.status === 400 && ncPub.json.code === 'EBAY_STORE_NOT_CONNECTED', ncPub.json);
 
     // ---- OAuth consent flow: link → wrong state → real callback ----
     const cu = await call('customer', 'GET', '/api/ebay/connect-url');
@@ -1572,7 +1572,7 @@ async function main() {
     check('disconnect clears the connection', st2.json.connection.connected === false, st2.json.connection);
     const dcPub = await call('customer', 'POST', `/api/ebay/listings/${preDraft.json.item.id}/publish`, {});
     check('publish refused after disconnect',
-      dcPub.status === 400 && dcPub.json.code === 'EBAY_NOT_CONNECTED', dcPub.json);
+      dcPub.status === 400 && dcPub.json.code === 'EBAY_STORE_NOT_CONNECTED', dcPub.json);
     const delDraft = await call('customer', 'DELETE', `/api/ebay/listings/${preDraft.json.item.id}`);
     check('draft delete works', delDraft.json.ok === true, delDraft.json);
     const admDb2 = await call('admin', 'GET', '/api/admin/database');
@@ -1734,6 +1734,47 @@ async function main() {
 
     // ---- Pro cleanup: delete the scratch drafts this section made ----
     await call('customer', 'POST', '/api/ebay/listings/bulk', { ids: [csvDraftId, rel.json.item.id], action: 'delete' });
+    }
+
+    // ---- eBay error states: keys vs store connection are distinct ----
+    {
+    // Store disconnected, developer keys still configured: research is
+    // an application-token feature and must keep working — it never
+    // needed the client's store connection.
+    await call('admin', 'POST', '/api/admin/ebay/disconnect', {});
+    const rsNoStore = await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('LED headlight bulbs'));
+    check('ebay errors: research works with keys configured but NO store connected',
+      rsNoStore.status === 200 && Array.isArray(rsNoStore.json.items), rsNoStore.json && rsNoStore.json.error);
+    const compNoStore = await call('customer', 'GET', '/api/ebay/research/seller?keyword=' + encodeURIComponent('LED headlight'));
+    check('ebay errors: competitor research also works without the store',
+      compNoStore.status === 200 && compNoStore.json.mode === 'keyword', compNoStore.json && compNoStore.json.error);
+    const syncNoStore = await call('customer', 'POST', '/api/ebay/store/sync', {});
+    check('ebay errors: store sync without a connection \u2192 503 EBAY_STORE_NOT_CONNECTED with the honest message',
+      syncNoStore.status === 503 && syncNoStore.json.code === 'EBAY_STORE_NOT_CONNECTED'
+      && /not connected yet/.test(syncNoStore.json.error || '') && /research still works/.test(syncNoStore.json.error || ''), syncNoStore.json);
+    const polNoStore = await call('customer', 'GET', '/api/ebay/policies');
+    check('ebay errors: policies without a connection \u2192 409 EBAY_STORE_NOT_CONNECTED',
+      polNoStore.status === 409 && polNoStore.json.code === 'EBAY_STORE_NOT_CONNECTED', polNoStore.json);
+
+    // Keys incomplete (App ID cleared — an empty Cert ID secret would be
+    // kept by the provider-save rule, so the App ID is the lever):
+    // research AND store features report the keys problem, distinctly.
+    await call('admin', 'PUT', '/api/admin/providers', { providers: { ebay: { appId: '', certId: EBAY_CREDS.certId, ruName: EBAY_CREDS.ruName, env: 'production' } } });
+    const rsNoKeys = await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('LED headlight bulbs'));
+    check('ebay errors: research without keys \u2192 503 EBAY_KEYS_NOT_CONFIGURED naming the missing Cert ID step',
+      rsNoKeys.status === 503 && rsNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED'
+      && /Cert ID/.test(rsNoKeys.json.error || '') && !/temporarily unavailable/.test(rsNoKeys.json.error || ''), rsNoKeys.json);
+    const compNoKeys = await call('customer', 'GET', '/api/ebay/research/seller?keyword=' + encodeURIComponent('Brake pads'));
+    check('ebay errors: competitor research without keys \u2192 EBAY_KEYS_NOT_CONFIGURED',
+      compNoKeys.status === 503 && compNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED', compNoKeys.json);
+    const trendNoKeys = await call('customer', 'GET', '/api/ebay/research/trend?keyword=' + encodeURIComponent('LED headlight bulbs'));
+    check('ebay errors: trend reads without keys \u2192 EBAY_KEYS_NOT_CONFIGURED',
+      trendNoKeys.status === 503 && trendNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED', trendNoKeys.json);
+    const syncNoKeys = await call('customer', 'POST', '/api/ebay/store/sync', {});
+    check('ebay errors: store sync checks keys before the store \u2192 EBAY_KEYS_NOT_CONFIGURED',
+      syncNoKeys.status === 503 && syncNoKeys.json.code === 'EBAY_KEYS_NOT_CONFIGURED', syncNoKeys.json);
+    // Restore the keys for any later sections.
+    await call('admin', 'PUT', '/api/admin/providers', { providers: { ebay: { appId: EBAY_CREDS.appId, certId: EBAY_CREDS.certId, ruName: EBAY_CREDS.ruName, env: 'production' } } });
     }
 
     // ---- history store/load against a throwaway DB ----
