@@ -39,6 +39,7 @@ const reportsLib = require('./lib/reports');
 const offersLib = require('./lib/offers');
 const dealsLib = require('./lib/deals');
 const arbitrageLib = require('./lib/arbitrage');
+const ebayLib = require('./lib/ebay');
 
 const PORT = process.env.PORT || 3000;
 
@@ -126,6 +127,30 @@ let ARB_SETTINGS = loadArbitrageSettings();
 function saveArbitrageSettings(next) {
   ARB_SETTINGS = next;
   db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('arbitrage', ?)").run(JSON.stringify(ARB_SETTINGS));
+}
+
+/* ---------------------------- eBay settings ------------------------------ */
+/* eBay module defaults (app_settings key 'ebay_settings'): the draft
+ * condition/quantity preselects and the SEO title template. The
+ * developer keys live in PROVIDER_CFG.ebay (Admin → Providers) and the
+ * client store's OAuth tokens in app_settings 'ebay_connection'
+ * (lib/ebay.js) — neither is ever exposed to customers. */
+function loadEbaySettings() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key='ebay_settings'").get();
+  if (row) {
+    try {
+      const p = JSON.parse(row.value);
+      if (p && typeof p === 'object') return ebayLib.cleanSettings(p, ebayLib.DEFAULT_SETTINGS);
+    } catch (e) { /* fall through to defaults */ }
+  }
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('ebay_settings', ?)")
+    .run(JSON.stringify(ebayLib.DEFAULT_SETTINGS));
+  return { ...ebayLib.DEFAULT_SETTINGS };
+}
+let EBAY_SETTINGS = loadEbaySettings();
+function saveEbaySettings(next) {
+  EBAY_SETTINGS = next;
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('ebay_settings', ?)").run(JSON.stringify(EBAY_SETTINGS));
 }
 
 /* ---------------------------- provider settings ---------------------------- */
@@ -278,6 +303,23 @@ function requireAdmin(req, res, next) {
   req.admin = a;
   next();
 }
+/* Either an admin session OR a customer session (the VA works from the
+ * customer workspace; the owner manages from admin). Used only by the
+ * eBay connect-link endpoint — generating the link needs no secrets and
+ * the link itself is useless without the store owner's eBay sign-in. */
+function requireAdminOrCustomer(req, res, next) {
+  const as = sessionFrom(req, 'admin');
+  if (as) {
+    const a = db.prepare('SELECT * FROM admins WHERE id=?').get(as.account_id);
+    if (a) { req.admin = a; return next(); }
+  }
+  const cs = sessionFrom(req, 'customer');
+  if (cs) {
+    const u = db.prepare('SELECT * FROM users WHERE id=?').get(cs.account_id);
+    if (u && u.status !== 'suspended') { req.user = u; return next(); }
+  }
+  return res.status(401).json({ error: 'Please log in to continue.' });
+}
 function publicUser(u) {
   const info = plansLib.planInfo(u, PLANS);
   return {
@@ -395,7 +437,7 @@ app.get('/robots.txt', (req, res) => {
 });
 app.get('/sitemap.xml', (req, res) => {
   const base = publicBase(req);
-  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/finder/deals', '/#/app/calculator', '/#/app/arbitrage', '/#/app/deals', '/#/app/reports'];
+  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/finder/deals', '/#/app/calculator', '/#/app/arbitrage', '/#/app/ebay', '/#/app/deals', '/#/app/reports'];
   res.type('application/xml').send(
     '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     urls.map((u) => `  <url><loc>${base}${u}</loc></url>`).join('\n') + '\n</urlset>\n');
@@ -1285,6 +1327,331 @@ app.post('/api/arbitrage/manual', requireCustomer, (req, res) => {
   res.json({ asin, manual: entry });
 });
 
+/* ---------------------------------- eBay ---------------------------------- */
+/* Client-store connection + research + auto-listing (lib/ebay.js).
+ * The connected account is a CLIENT's eBay store, granted through
+ * eBay's official OAuth consent flow — the store owner signs in on
+ * eBay's own page; no password is collected anywhere. Tokens stay
+ * server-side (app_settings 'ebay_connection'); every response below
+ * exposes only ebayLib.publicConnection(). Publishing is hard-gated:
+ * developer keys + connected store + chosen policies + a confirmed,
+ * fresh preview — in that order — before any Sell API call is made. */
+function ebayKeys() {
+  const def = providersLib.providerDef('ebay');
+  const cfg = PROVIDER_CFG.ebay || {};
+  return providersLib.isConfigured(def, cfg) ? { def, cfg } : null;
+}
+const loadEbayConn = () => ebayLib.loadConnection(db);
+const persistEbayConn = (conn) => ebayLib.saveConnection(db, conn);
+const EBAY_IMG_DIR = path.join(DATA_DIR, 'ebay-images');
+
+function ebayHtmlPage(title, bodyHtml) {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(title)} — ${escHtml(SITE.brandName)}</title></head>`
+    + `<body style="font-family:system-ui,sans-serif;max-width:560px;margin:60px auto;padding:0 20px;line-height:1.55"><h1>${escHtml(title)}</h1>${bodyHtml}</body></html>`;
+}
+
+app.get('/api/ebay/status', requireCustomer, (req, res) => {
+  res.json({
+    keysConfigured: Boolean(ebayKeys()),
+    connection: ebayLib.publicConnection(loadEbayConn()),
+    defaults: {
+      condition: EBAY_SETTINGS.defaultCondition,
+      quantity: EBAY_SETTINGS.defaultQuantity,
+      titleTemplate: EBAY_SETTINGS.titleTemplate,
+      conditions: ebayLib.CONDITIONS.map((c) => ({ value: c, label: ebayLib.CONDITION_LABELS[c] })),
+    },
+  });
+});
+app.get('/api/ebay/connect-url', requireAdminOrCustomer, (req, res) => {
+  const keys = ebayKeys();
+  if (!keys) return res.status(400).json({ error: 'eBay developer keys are not configured yet. Add them in Admin → Providers → eBay first.', code: 'EBAY_KEYS_MISSING' });
+  const state = ebayLib.newOauthState();
+  ebayLib.setOauthState(db, state);
+  res.json({ url: ebayLib.consentUrl(keys.cfg, state), callbackUrl: ebayLib.CALLBACK_URL });
+});
+/* OAuth callback — hit by the STORE OWNER's browser straight from
+ * eBay, so it cannot require a Lumza session. The single-use state
+ * (30-minute window) is the guard. Answers with a plain HTML page. */
+app.get('/api/ebay/callback', async (req, res) => {
+  const fail = (msg) => res.status(400).type('html').send(ebayHtmlPage('Connection not completed', `<p>${escHtml(msg)}</p><p>You can close this tab and ask for a fresh authorization link.</p>`));
+  const keys = ebayKeys();
+  if (!keys) return fail('The eBay developer keys are not configured on Lumza yet, so the connection cannot be finished.');
+  const code = String(req.query.code || '');
+  const state = String(req.query.state || '');
+  if (!code) return fail('eBay did not return an authorization code. The grant may have been declined.');
+  if (!ebayLib.takeOauthState(db, state)) return fail('This authorization link has expired or was already used.');
+  try {
+    const tokens = await ebayLib.exchangeCode(keys.cfg, code);
+    let username = null;
+    try { username = await ebayLib.fetchUsername(keys.cfg, tokens.accessToken); } catch (e) { /* identity is best-effort; the tokens are the connection */ }
+    ebayLib.saveConnection(db, {
+      ...tokens,
+      username,
+      connectedAt: new Date().toISOString(),
+      env: keys.cfg.env || 'production',
+    });
+    res.type('html').send(ebayHtmlPage('eBay store connected ✅',
+      `<p>Thank you — your eBay store${username ? ` (<b>${escHtml(username)}</b>)` : ''} is now connected to ${escHtml(SITE.brandName)}.</p><p>You can close this tab.</p>`));
+  } catch (e) {
+    fail(`eBay could not complete the connection: ${e.message || 'unknown error'}`);
+  }
+});
+async function ebayDisconnect(req, res) {
+  const conn = loadEbayConn();
+  const keys = ebayKeys();
+  if (conn && keys) {
+    // Best-effort revoke at eBay; local clearing happens regardless.
+    try {
+      await fetch(`${ebayLib.apiBase(keys.cfg)}/identity/v1/oauth2/revoke`, {
+        method: 'POST',
+        headers: { Authorization: 'Basic ' + Buffer.from(`${keys.cfg.appId}:${keys.cfg.certId}`).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: conn.refreshToken, token_type_hint: 'refresh_token' }).toString(),
+      });
+    } catch (e) { /* revoke is best-effort */ }
+  }
+  ebayLib.clearConnection(db);
+  res.json({ ok: true, connection: ebayLib.publicConnection(null) });
+}
+app.post('/api/ebay/disconnect', requireAdmin, ebayDisconnect);
+
+/* ------------------------------- research -------------------------------- */
+app.get('/api/ebay/research/search', requireCustomer, async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'Enter a keyword to research.' });
+  const keys = ebayKeys();
+  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  let items = [];
+  let total = 0;
+  let browseError = null;
+  try {
+    const r = await ebayLib.browseSearch(keys.cfg, q, { limit: intOrNull(req.query.limit) || 20 });
+    items = r.items;
+    total = r.total;
+  } catch (e) { browseError = e.message || 'eBay Browse search failed.'; }
+  let categories = [];
+  try { categories = await ebayLib.categorySuggestions(keys.cfg, q); } catch (e) { /* suggestions are best-effort */ }
+  /* Sold: Marketplace Insights first (limited-release scope). When
+   * eBay has not granted it, fall back to the Arbitrage Finder's sold
+   * route — the source label travels with the numbers either way. */
+  let sold = await ebayLib.insightsSold(keys.cfg, q);
+  if (sold.status !== 'ok') {
+    const arb = await arbitrageLib.fetchEbaySold(db, q, {
+      proxyKey: (PROVIDER_CFG.readerproxy || {}).apiKey,
+      cacheMinutes: ARB_SETTINGS.cacheMinutes,
+    });
+    sold = {
+      status: arb.status, source: 'ebay_sold_pages',
+      count: arb.count, medianCents: arb.medianCents, avgCents: arb.avgCents,
+      listings: (arb.listings || []).slice(0, 10),
+      note: 'Marketplace Insights is not granted to this eBay app, so sold figures come from eBay sold-listing pages (Arbitrage Finder route).',
+    };
+  }
+  res.json({ query: q, items, total, categories, sold, browseError });
+});
+app.get('/api/ebay/research/categories', requireCustomer, async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'Enter a keyword.' });
+  const keys = ebayKeys();
+  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  try {
+    res.json({ categories: await ebayLib.categorySuggestions(keys.cfg, q) });
+  } catch (e) { res.status(502).json({ error: e.message || 'Category suggestions failed.' }); }
+});
+app.get('/api/ebay/research/aspects', requireCustomer, async (req, res) => {
+  const categoryId = String(req.query.categoryId || '').trim();
+  if (!categoryId) return res.status(400).json({ error: 'A category ID is required.' });
+  const keys = ebayKeys();
+  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  try {
+    res.json({ aspects: await ebayLib.categoryAspects(keys.cfg, categoryId) });
+  } catch (e) { res.status(502).json({ error: e.message || 'Item specifics lookup failed.' }); }
+});
+app.get('/api/ebay/policies', requireCustomer, async (req, res) => {
+  const keys = ebayKeys();
+  if (!keys) return res.status(503).json({ error: NOT_CONNECTED_MESSAGE, code: 'NOT_CONNECTED' });
+  const conn = loadEbayConn();
+  if (!conn) return res.status(409).json({ error: 'No client eBay account is connected yet.', code: 'EBAY_NOT_CONNECTED' });
+  try {
+    const token = await ebayLib.getValidUserToken(keys.cfg, conn, persistEbayConn);
+    res.json({ policies: await ebayLib.fetchPolicies(keys.cfg, token, EBAY_SETTINGS.marketplaceId) });
+  } catch (e) { res.status(502).json({ error: e.message || 'Could not load the account policies.' }); }
+});
+
+/* ------------------------------- listings -------------------------------- */
+app.get('/api/ebay/listings', requireCustomer, (req, res) => {
+  res.json({ items: ebayLib.listListings(db, req.user.id), connection: ebayLib.publicConnection(loadEbayConn()) });
+});
+app.post('/api/ebay/listings', requireCustomer, (req, res) => {
+  const b = { ...(req.body || {}) };
+  if (typeof b.title === 'string' && b.title.length > 140) b.title = ebayLib.clampTitle(b.title, 140);
+  const cleaned = ebayLib.cleanListingInput(b, {
+    condition: EBAY_SETTINGS.defaultCondition,
+    quantity: EBAY_SETTINGS.defaultQuantity,
+  });
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  const item = ebayLib.createListing(db, req.user.id, cleaned.value, ebayLib.makeSku(db, req.user.id));
+  res.status(201).json({ item });
+});
+app.get('/api/ebay/listings/:id', requireCustomer, (req, res) => {
+  const item = ebayLib.getListing(db, req.user.id, Number(req.params.id));
+  if (!item) return res.status(404).json({ error: 'Listing draft not found.' });
+  res.json({ item });
+});
+app.put('/api/ebay/listings/:id', requireCustomer, (req, res) => {
+  const row = ebayLib.getListingRow(db, req.user.id, Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Listing draft not found.' });
+  if (row.status === 'live') return res.status(409).json({ error: 'This listing is live on eBay — end it on eBay before editing the draft.' });
+  const cleaned = ebayLib.cleanListingInput(req.body || {}, ebayLib.listingRowOut(row));
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  res.json({ item: ebayLib.updateListing(db, req.user.id, row.id, cleaned.value) });
+});
+app.delete('/api/ebay/listings/:id', requireCustomer, (req, res) => {
+  const row = ebayLib.getListingRow(db, req.user.id, Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Listing draft not found.' });
+  if (!ebayLib.deleteListing(db, req.user.id, row.id)) {
+    return res.status(409).json({ error: 'Only draft listings can be deleted here.' });
+  }
+  res.json({ ok: true });
+});
+app.post('/api/ebay/listings/:id/title', requireCustomer, (req, res) => {
+  const item = ebayLib.getListing(db, req.user.id, Number(req.params.id));
+  if (!item) return res.status(404).json({ error: 'Listing draft not found.' });
+  const b = req.body || {};
+  const title = ebayLib.buildSeoTitle({
+    keyword: typeof b.keyword === 'string' ? b.keyword : '',
+    brand: typeof b.brand === 'string' ? b.brand : (item.aspects.Brand && item.aspects.Brand[0]) || '',
+    title: item.title,
+    aspects: item.aspects,
+    template: EBAY_SETTINGS.titleTemplate,
+  });
+  res.json({ title, length: title.length });
+});
+app.post('/api/ebay/listings/:id/description-template', requireCustomer, (req, res) => {
+  const item = ebayLib.getListing(db, req.user.id, Number(req.params.id));
+  if (!item) return res.status(404).json({ error: 'Listing draft not found.' });
+  const description = ebayLib.buildDescription({
+    title: item.title, aspects: item.aspects, conditionLabel: item.conditionLabel,
+  }).split('{storePolicies}').join('Shipping, payment and returns follow the policies selected for this listing on eBay.');
+  res.json({ description });
+});
+function ebayDraftOr404(req, res) {
+  const row = ebayLib.getListingRow(db, req.user.id, Number(req.params.id));
+  if (!row) { res.status(404).json({ error: 'Listing draft not found.' }); return null; }
+  if (row.status === 'live') { res.status(409).json({ error: 'This listing is live on eBay — end it on eBay before editing the draft.' }); return null; }
+  return row;
+}
+app.post('/api/ebay/listings/:id/images', requireCustomer, (req, res) => {
+  const row = ebayDraftOr404(req, res);
+  if (!row) return;
+  const url = String((req.body && req.body.url) || '').trim();
+  if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Image URL must start with http:// or https://.' });
+  const item = ebayLib.listingRowOut(row);
+  const cleaned = ebayLib.cleanListingInput({ images: [...item.images, { type: 'url', url }] }, item);
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  res.json({ item: ebayLib.updateListing(db, req.user.id, row.id, cleaned.value) });
+});
+app.post('/api/ebay/listings/:id/images/upload', requireCustomer, (req, res) => {
+  const row = ebayDraftOr404(req, res);
+  if (!row) return;
+  const b = req.body || {};
+  const contentType = String(b.contentType || '');
+  const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' }[contentType];
+  if (!ext) return res.status(400).json({ error: 'Only JPG, PNG, WebP or GIF images can be uploaded.' });
+  const buf = Buffer.from(String(b.dataBase64 || ''), 'base64');
+  if (!buf.length || buf.length > 700 * 1024) return res.status(400).json({ error: 'Image must be between 1 byte and 700 KB.' });
+  fs.mkdirSync(EBAY_IMG_DIR, { recursive: true });
+  const name = `${crypto.randomBytes(16).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(EBAY_IMG_DIR, name), buf);
+  const item = ebayLib.listingRowOut(row);
+  const cleaned = ebayLib.cleanListingInput({ images: [...item.images, { type: 'file', name, url: `/api/ebay/images/${name}` }] }, item);
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  res.status(201).json({ item: ebayLib.updateListing(db, req.user.id, row.id, cleaned.value) });
+});
+app.delete('/api/ebay/listings/:id/images/:idx', requireCustomer, (req, res) => {
+  const row = ebayDraftOr404(req, res);
+  if (!row) return;
+  const item = ebayLib.listingRowOut(row);
+  const idx = Number(req.params.idx);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= item.images.length) return res.status(400).json({ error: 'Image index out of range.' });
+  const images = item.images.filter((_, i) => i !== idx);
+  const cleaned = ebayLib.cleanListingInput({ images }, item);
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  res.json({ item: ebayLib.updateListing(db, req.user.id, row.id, cleaned.value) });
+});
+/* Uploaded listing images are served back so the preview can show
+ * them; the filename is an unguessable random hex name. */
+app.get('/api/ebay/images/:name', (req, res) => {
+  const name = String(req.params.name || '');
+  if (!/^[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(name)) return res.status(404).json({ error: 'Not found.' });
+  const file = path.join(EBAY_IMG_DIR, name);
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Not found.' });
+  res.sendFile(file);
+});
+app.post('/api/ebay/listings/:id/preview-confirm', requireCustomer, (req, res) => {
+  const row = ebayDraftOr404(req, res);
+  if (!row) return;
+  db.prepare("UPDATE ebay_listings SET preview_confirmed_at = ? WHERE id = ? AND owner_id = ?").run(new Date().toISOString(), row.id, req.user.id);
+  res.json({ item: ebayLib.getListing(db, req.user.id, row.id) });
+});
+app.post('/api/ebay/listings/:id/publish', requireCustomer, async (req, res) => {
+  const row = ebayLib.getListingRow(db, req.user.id, Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Listing draft not found.' });
+  if (row.status === 'live') return res.status(409).json({ error: 'This listing is already live on eBay.', code: 'EBAY_ALREADY_LIVE' });
+  const keys = ebayKeys();
+  if (!keys) return res.status(400).json({ error: 'eBay developer keys are not configured yet. Add them in Admin → Providers → eBay first.', code: 'EBAY_KEYS_MISSING' });
+  const conn = loadEbayConn();
+  if (!conn) return res.status(400).json({ error: 'No client eBay account is connected yet. Send the client the authorization link first.', code: 'EBAY_NOT_CONNECTED' });
+  const item = ebayLib.listingRowOut(row);
+  const missing = [];
+  if (!item.title) missing.push('a title');
+  if (!item.categoryId) missing.push('a category');
+  if (item.priceCents == null) missing.push('a price');
+  if (!(item.images || []).length) missing.push('at least one image');
+  if (missing.length) return res.status(400).json({ error: `The listing still needs ${missing.join(', ')}.`, code: 'EBAY_INCOMPLETE' });
+  if (!item.fulfillmentPolicyId || !item.paymentPolicyId || !item.returnPolicyId) {
+    return res.status(400).json({ error: 'Choose the fulfillment, payment and return policies from the connected account before publishing.', code: 'EBAY_POLICIES_MISSING' });
+  }
+  if (!item.previewFresh) {
+    return res.status(400).json({ error: 'Review the listing preview and confirm it before publishing.', code: 'EBAY_PREVIEW_REQUIRED' });
+  }
+  try {
+    const result = await ebayLib.publishListing({
+      cfg: keys.cfg, conn, persist: persistEbayConn, draft: item,
+      readImageFile: async (name) => {
+        if (!/^[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(String(name))) return null;
+        const file = path.join(EBAY_IMG_DIR, String(name));
+        if (!fs.existsSync(file)) return null;
+        const ext = path.extname(file).slice(1).toLowerCase();
+        return { buffer: fs.readFileSync(file), filename: path.basename(file), contentType: { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' }[ext] || 'image/jpeg' };
+      },
+    });
+    db.prepare(`UPDATE ebay_listings SET status = 'live', offer_id = ?, listing_id = ?, listing_url = ?,
+      images_json = ?, last_error = NULL, last_synced_at = datetime('now'), updated_at = datetime('now')
+      WHERE id = ? AND owner_id = ?`)
+      .run(result.offerId, result.listingId, result.listingUrl,
+        JSON.stringify(result.hostedImageUrls.map((u) => ({ type: 'url', url: u }))), row.id, req.user.id);
+    res.json({ item: ebayLib.getListing(db, req.user.id, row.id), warnings: result.warnings });
+  } catch (e) {
+    db.prepare("UPDATE ebay_listings SET status = 'error', last_error = ?, updated_at = datetime('now') WHERE id = ? AND owner_id = ?")
+      .run(String(e.message || 'Publish failed.').slice(0, 500), row.id, req.user.id);
+    res.status(502).json({ error: e.message || 'Publishing to eBay failed.', item: ebayLib.getListing(db, req.user.id, row.id) });
+  }
+});
+app.post('/api/ebay/listings/:id/sync', requireCustomer, async (req, res) => {
+  const row = ebayLib.getListingRow(db, req.user.id, Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Listing draft not found.' });
+  const keys = ebayKeys();
+  if (!keys) return res.status(400).json({ error: 'eBay developer keys are not configured yet.', code: 'EBAY_KEYS_MISSING' });
+  const conn = loadEbayConn();
+  if (!conn) return res.status(400).json({ error: 'No client eBay account is connected yet.', code: 'EBAY_NOT_CONNECTED' });
+  try {
+    const r = await ebayLib.syncListing({ cfg: keys.cfg, conn, persist: persistEbayConn, draft: ebayLib.listingRowOut(row) });
+    db.prepare(`UPDATE ebay_listings SET status = ?, listing_id = ?, listing_url = ?, last_synced_at = datetime('now') WHERE id = ? AND owner_id = ?`)
+      .run(r.status, r.listingId, r.listingUrl, row.id, req.user.id);
+    res.json({ item: ebayLib.getListing(db, req.user.id, row.id), ebayStatus: r.ebayStatus });
+  } catch (e) { res.status(502).json({ error: e.message || 'Sync failed.' }); }
+});
+
 /* --------------------------------- billing --------------------------------- */
 /* Manual activation only: the customer requests a plan, the admin
  * activates it after payment is arranged off-platform. No fake checkout. */
@@ -1411,11 +1778,15 @@ app.get('/api/admin/stats', requireAdmin, (req, res) => {
   const watchlistItems = db.prepare('SELECT COUNT(*) AS n FROM watchlist').get().n;
   const pendingRequests = db.prepare('SELECT COUNT(*) AS n FROM users WHERE plan_requested IS NOT NULL').get().n;
   const arbUsage = arbitrageLib.usageStats(db);
+  const ebayUsage = ebayLib.usageStats(db);
   res.json({
     users, paidUsers, liveCallsThisMonth: callsMonth, watchlistItems,
     pendingPlanRequests: pendingRequests,
     arbitrageWatchItems: arbUsage.watchItems,
     arbitrageManualPrices: arbUsage.manualPrices,
+    ebayDrafts: ebayUsage.drafts,
+    ebayLiveListings: ebayUsage.live,
+    ebayConnected: ebayLib.publicConnection(loadEbayConn()).connected,
     providers: providerStatusList(),
   });
 });
@@ -1429,7 +1800,7 @@ app.get('/api/admin/database', requireAdmin, (req, res) => {
     try { return db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n; } catch (e) { return null; }
   };
   const tables = {};
-  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions', 'discount_codes', 'code_redemptions', 'arbitrage_watch', 'arbitrage_manual', 'arbitrage_cache', 'arbitrage_source_status']) {
+  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions', 'discount_codes', 'code_redemptions', 'arbitrage_watch', 'arbitrage_manual', 'arbitrage_cache', 'arbitrage_source_status', 'ebay_listings']) {
     tables[t] = count(t);
   }
   let dbFileBytes = null;
@@ -1579,6 +1950,7 @@ app.delete('/api/admin/customers/:id', requireAdmin, (req, res) => {
   db.prepare('DELETE FROM watchlist WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM arbitrage_watch WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM arbitrage_manual WHERE owner_id=?').run(id);
+  db.prepare('DELETE FROM ebay_listings WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM tracked_asins WHERE user_id=?').run(id);
   db.prepare('DELETE FROM search_calls WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM code_redemptions WHERE user_id=?').run(id);
@@ -1699,6 +2071,26 @@ app.put('/api/admin/arbitrage-settings', requireAdmin, (req, res) => {
   saveArbitrageSettings(next);
   res.json({ settings: ARB_SETTINGS });
 });
+/* eBay module admin (Admin → eBay): connection status (tokens are
+ * never exposed — only ebayLib.publicConnection), listing counts and
+ * the default listing preferences. Developer keys live in
+ * Admin → Providers → eBay. */
+app.get('/api/admin/ebay', requireAdmin, (req, res) => {
+  res.json({
+    keysConfigured: Boolean(ebayKeys()),
+    connection: ebayLib.publicConnection(loadEbayConn()),
+    settings: EBAY_SETTINGS,
+    usage: ebayLib.usageStats(db),
+    callbackUrl: ebayLib.CALLBACK_URL,
+    conditions: ebayLib.CONDITIONS.map((c) => ({ value: c, label: ebayLib.CONDITION_LABELS[c] })),
+  });
+});
+app.put('/api/admin/ebay-settings', requireAdmin, (req, res) => {
+  const next = ebayLib.cleanSettings((req.body && req.body.settings) || {}, EBAY_SETTINGS);
+  saveEbaySettings(next);
+  res.json({ settings: EBAY_SETTINGS });
+});
+app.post('/api/admin/ebay/disconnect', requireAdmin, ebayDisconnect);
 app.get('/api/admin/providers', requireAdmin, (req, res) => res.json({ providers: providerAdminList() }));
 app.put('/api/admin/providers', requireAdmin, (req, res) => {
   const incoming = (req.body && req.body.providers) || {};
@@ -1725,6 +2117,7 @@ const PROVIDER_TESTERS = {
   ads: (cfg) => adsApi.testConnection(cfg),
   brightdata: (cfg) => providersLib.brightDataTest(cfg),
   readerproxy: (cfg) => providersLib.readerProxyTest(cfg),
+  ebay: (cfg) => providersLib.ebayTest(cfg),
 };
 app.post('/api/admin/providers/:id/test', requireAdmin, async (req, res) => {
   const tester = PROVIDER_TESTERS[req.params.id];

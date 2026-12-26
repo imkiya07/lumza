@@ -136,6 +136,7 @@ const SIDEBAR_GROUPS = [
   ['SOURCING', [
     ['#/app/calculator', 'Profit Calculator', '🧮'],
     ['#/app/arbitrage', 'Arbitrage Finder', '⚖️'],
+    ['#/app/ebay', 'eBay Listings', '🛒'],
     ['#/app/watchlist', 'Watchlist', '⭐'],
     ['#/app/tracked', 'Tracked', '📈'],
   ]],
@@ -1408,6 +1409,396 @@ async function arbitragePage() {
   loadArbWatchlist();
 }
 
+/* ------------------------------ eBay module ------------------------------ */
+/* Client-store connection + research + auto-listing. The client
+ * connects their own eBay store through eBay's official consent link
+ * (they sign in on eBay's own page — no password is shared). Listings
+ * are drafts here first; publishing needs the store connected, the
+ * account's policies chosen and the preview confirmed — the server
+ * enforces the same gates. Sold figures always carry their source. */
+async function ebayPage() {
+  view.innerHTML = `<div class="wrap"><h1>eBay Research &amp; Listings</h1>
+    <p class="muted">Research what sells on eBay, build SEO-ready drafts, and publish them to the <b>client's connected eBay store</b>. The store owner connects their account with an official eBay authorization link — nobody shares a password.</p>
+    <div id="ebConn"><p class="muted">Loading…</p></div>
+    <div class="card" style="margin-top:16px"><h3 style="margin-top:0">eBay research</h3>
+      <form id="ebSearch" class="filters"><div class="f grow"><label>Keyword</label><input name="q" required placeholder="e.g. LED headlight bulbs 9005"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Search eBay</button></div></form>
+      <div id="ebRes"></div></div>
+    <h2 style="margin-top:30px">My Lumza listings</h2>
+    <p><button class="btn small" id="ebNew">+ New manual draft</button></p>
+    <div id="ebList"><p class="muted">Loading…</p></div>
+    <div id="ebBuilder"></div>
+  </div>`;
+
+  let status = null;
+  let current = null;      // the draft open in the builder
+  let policies = null;     // connected account's policies (loaded on demand)
+
+  /* ------------------------------ connection ------------------------------ */
+  async function loadConn() {
+    const box = $('#ebConn');
+    try {
+      status = await api('/api/ebay/status');
+      if (!status.keysConfigured) { box.innerHTML = unavailableBox(); return; }
+      const c = status.connection || {};
+      if (!c.connected) {
+        box.innerHTML = `<div class="card"><h3 style="margin-top:0">Client store: not connected</h3>
+          <p class="small muted">Send the store owner the authorization link below. They open it, sign in on <b>eBay's own page</b> and grant access — their password is never shared with Lumza or with you. The link expires in 30 minutes and works once; generate a fresh one whenever you need it.</p>
+          <p><button class="btn small" id="ebLinkBtn">Get client authorization link</button></p>
+          <div id="ebLinkOut"></div></div>`;
+        $('#ebLinkBtn').addEventListener('click', async () => {
+          const out = $('#ebLinkOut');
+          out.innerHTML = '<p class="muted small">Preparing…</p>';
+          try {
+            const r = await api('/api/ebay/connect-url');
+            out.innerHTML = `<div class="filters"><div class="f grow"><label>Send this link to the client</label><input id="ebLink" readonly value="${esc(r.url)}"></div>
+              <div class="f"><label>&nbsp;</label><button class="btn small" id="ebCopy" type="button">Copy link</button></div></div>
+              <p class="small muted">After the client grants access, reload this page — the store will show as connected.</p>`;
+            $('#ebCopy').addEventListener('click', () => { const i = $('#ebLink'); i.select(); document.execCommand('copy'); $('#ebCopy').textContent = 'Copied ✓'; });
+          } catch (e) { out.innerHTML = errBox(e); }
+        });
+      } else {
+        box.innerHTML = `<div class="card"><h3 style="margin-top:0">Client store: <span class="badge up">connected</span></h3>
+          <p class="small">eBay account: <b>${esc(c.username || '—')}</b> · connected ${esc(String(c.connectedAt || '').slice(0, 16).replace('T', ' '))} · ${esc(c.env || 'production')}</p>
+          <p class="small muted">Publishing sends listings to this account. Disconnecting is done by the admin (Admin → eBay).</p></div>`;
+      }
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+
+  /* ------------------------------- research ------------------------------- */
+  $('#ebSearch').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const q = e.target.q.value.trim();
+    const box = $('#ebRes');
+    if (!q) return;
+    box.innerHTML = '<p class="muted">Searching eBay…</p>';
+    try {
+      const r = await api(`/api/ebay/research/search?q=${encodeURIComponent(q)}`);
+      const s = r.sold || {};
+      const soldLine = s.medianCents != null
+        ? `<p class="small">eBay sold (90 days): median <b>${money(s.medianCents)}</b> · avg ${money(s.avgCents)} · ${num(s.count || 0)} sold <span class="badge est">source: ${s.source === 'marketplace_insights' ? 'Marketplace Insights' : 'sold-listing pages'}</span></p>`
+        : `<p class="small muted">eBay sold data is unavailable for this search right now${s.status ? ` (status: ${esc(s.status)})` : ''} — no figures are shown rather than invented ones.</p>`;
+      const catChips = (r.categories || []).length
+        ? `<p class="small muted">Category suggestions: ${r.categories.slice(0, 4).map((c) => `<span class="badge">${esc(c.categoryName)}</span>`).join(' ')}</p>` : '';
+      box.innerHTML = soldLine + catChips
+        + (r.browseError ? `<div class="err">${esc(r.browseError)}</div>` : '')
+        + (r.items && r.items.length
+          ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Listing</th><th class="num">Price</th><th>Condition</th><th class="num">Shipping</th><th></th></tr></thead><tbody>
+            ${r.items.map((it, i) => `<tr><td>${it.imageUrl ? `<img class="thumb" src="${esc(it.imageUrl)}" alt=""> ` : ''}<b>${esc(it.title)}</b><br><span class="small muted">${it.itemUrl ? `<a href="${esc(it.itemUrl)}" target="_blank" rel="noopener">view on eBay</a>` : ''}</span></td>
+              <td class="num"><b>${money(it.priceCents)}</b></td><td>${esc(it.condition || '—')}</td>
+              <td class="num">${it.shippingCents == null ? '—' : it.shippingCents === 0 ? 'Free' : money(it.shippingCents)}</td>
+              <td><button class="btn small" data-ebdraft="${i}">Create draft</button></td></tr>`).join('')}
+            </tbody></table></div>`
+          : '<p>No active listings found for that keyword.</p>');
+      box.querySelectorAll('[data-ebdraft]').forEach((btn) => btn.addEventListener('click', async () => {
+        const it = r.items[Number(btn.getAttribute('data-ebdraft'))];
+        btn.disabled = true;
+        try {
+          const cat = (r.categories || [])[0] || {};
+          const created = await api('/api/ebay/listings', { method: 'POST', body: JSON.stringify({
+            sourceType: 'research', sourceRef: it.itemId, title: it.title,
+            priceCents: it.priceCents, images: it.imageUrl ? [{ type: 'url', url: it.imageUrl }] : [],
+            categoryId: cat.categoryId || null, categoryName: cat.categoryName || null,
+          }) });
+          await loadListings();
+          openBuilder(created.item.id);
+        } catch (err) { alert(err.message); btn.disabled = false; }
+      }));
+    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+
+  /* ------------------------------- listings ------------------------------- */
+  function statusBadge(it) {
+    if (it.status === 'live') return '<span class="badge up">LIVE</span>';
+    if (it.status === 'error') return '<span class="badge down">ERROR</span>';
+    if (it.status === 'ended') return '<span class="badge est">ENDED</span>';
+    return '<span class="badge est">DRAFT</span>';
+  }
+  async function loadListings() {
+    const box = $('#ebList');
+    if (!box) return;
+    try {
+      const r = await api('/api/ebay/listings');
+      box.innerHTML = r.items.length ? `<div class="grid">${r.items.map((it) => `<div class="card">
+        ${it.images && it.images[0] ? `<img class="pimg" src="${esc(it.images[0].url || '')}" alt="">` : ''}
+        <h3>${esc(it.title || '(untitled draft)')}</h3>
+        <p class="small">${statusBadge(it)} · SKU ${esc(it.sku)}${it.categoryName ? ` · ${esc(it.categoryName)}` : ''}</p>
+        <p class="price">${money(it.priceCents)}</p>
+        ${it.status === 'live' && it.listingUrl ? `<p class="small"><a href="${esc(it.listingUrl)}" target="_blank" rel="noopener">View on eBay ↗</a></p>` : ''}
+        ${it.status === 'error' && it.lastError ? `<p class="small" style="color:var(--down)">${esc(it.lastError)}</p>` : ''}
+        <p style="margin-top:10px"><button class="btn small" data-ebedit="${it.id}">${it.status === 'live' ? 'View' : 'Edit draft'}</button>
+        ${it.offerId ? `<button class="btn small ghost" data-ebsync="${it.id}">Sync status</button>` : ''}
+        ${it.status === 'draft' || it.status === 'error' ? `<button class="btn small ghost" data-ebdel="${it.id}">Delete</button>` : ''}</p></div>`).join('')}</div>`
+        : '<p>No drafts yet — research a product above or create a manual draft.</p>';
+      box.querySelectorAll('[data-ebedit]').forEach((btn) => btn.addEventListener('click', () => openBuilder(Number(btn.getAttribute('data-ebedit')))));
+      box.querySelectorAll('[data-ebsync]').forEach((btn) => btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try { await api(`/api/ebay/listings/${btn.getAttribute('data-ebsync')}/sync`, { method: 'POST', body: '{}' }); loadListings(); }
+        catch (e) { alert(e.message); btn.disabled = false; }
+      }));
+      box.querySelectorAll('[data-ebdel]').forEach((btn) => btn.addEventListener('click', async () => {
+        if (!confirm('Delete this draft?')) return;
+        try { await api(`/api/ebay/listings/${btn.getAttribute('data-ebdel')}`, { method: 'DELETE' }); if (current && current.id === Number(btn.getAttribute('data-ebdel'))) { current = null; $('#ebBuilder').innerHTML = ''; } loadListings(); }
+        catch (e) { alert(e.message); }
+      }));
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  $('#ebNew').addEventListener('click', async () => {
+    try {
+      const created = await api('/api/ebay/listings', { method: 'POST', body: JSON.stringify({ title: '' }) });
+      await loadListings();
+      openBuilder(created.item.id);
+    } catch (e) { alert(e.message); }
+  });
+
+  /* ------------------------------- builder -------------------------------- */
+  function collectAspects() {
+    const aspects = {};
+    document.querySelectorAll('#ebAspects [data-aspect]').forEach((inp) => {
+      const v = inp.value.trim();
+      if (v) aspects[inp.getAttribute('data-aspect')] = [v];
+    });
+    return aspects;
+  }
+  function aspectInputs(aspects, taxonomy) {
+    const names = [];
+    const seen = new Set();
+    for (const a of taxonomy || []) if (!seen.has(a.name)) { seen.add(a.name); names.push(a); }
+    for (const k of Object.keys(aspects || {})) if (!seen.has(k)) { seen.add(k); names.push({ name: k, required: false, values: [] }); }
+    if (!names.length) return '<p class="small muted">Load a category\'s specifics, or just save — specifics can be added after choosing a category.</p>';
+    return names.map((a) => {
+      const cur = (aspects && aspects[a.name] && aspects[a.name][0]) || '';
+      const listId = `asp-${a.name.replace(/[^a-z0-9]+/gi, '-')}`;
+      return `<div class="f"><label>${esc(a.name)}${a.required ? ' *' : ''}</label><input data-aspect="${esc(a.name)}" value="${esc(cur)}" ${a.values && a.values.length ? `list="${listId}"` : ''} placeholder="${a.required ? 'required' : 'optional'}">
+        ${a.values && a.values.length ? `<datalist id="${listId}">${a.values.map((v) => `<option value="${esc(v)}">`).join('')}</datalist>` : ''}</div>`;
+    }).join('');
+  }
+  async function openBuilder(id) {
+    const wrap = $('#ebBuilder');
+    wrap.innerHTML = '<p class="muted">Loading draft…</p>';
+    try {
+      const r = await api(`/api/ebay/listings/${id}`);
+      current = r.item;
+      const it = current;
+      const conds = (status && status.defaults && status.defaults.conditions) || [];
+      wrap.innerHTML = `<div class="card" style="margin-top:22px"><h3 style="margin-top:0">Listing draft — ${esc(it.sku)} ${statusBadge(it)}</h3>
+      <div class="filters">
+        <div class="f grow"><label>Title (max 140) — <span id="ebTitleCount">${it.title.length}</span>/140</label><input id="ebTitle" value="${esc(it.title)}"></div>
+        <div class="f"><label>&nbsp;</label><button class="btn small ghost" id="ebSeo" type="button">Generate SEO title</button></div>
+      </div>
+      <div class="filters">
+        <div class="f"><label>Keyword for SEO title</label><input id="ebKeyword" placeholder="e.g. LED headlight bulbs 9005"></div>
+        <div class="f"><label>Brand</label><input id="ebBrand" value="${esc((it.aspects.Brand && it.aspects.Brand[0]) || '')}"></div>
+      </div>
+      <div class="filters">
+        <div class="f"><label>Category ID</label><input id="ebCatId" value="${esc(it.categoryId || '')}"></div>
+        <div class="f grow"><label>Category name</label><input id="ebCatName" value="${esc(it.categoryName || '')}"></div>
+        <div class="f"><label>&nbsp;</label><button class="btn small ghost" id="ebCatSuggest" type="button">Suggest from title</button></div>
+      </div>
+      <div id="ebCatOut"></div>
+      <div class="filters">
+        <div class="f"><label>Price ($)</label><input id="ebPrice" type="number" min="0" step="0.01" value="${it.priceCents != null ? (it.priceCents / 100).toFixed(2) : ''}"></div>
+        <div class="f"><label>Quantity</label><input id="ebQty" type="number" min="1" step="1" value="${it.quantity || 1}"></div>
+        <div class="f"><label>Condition</label><select id="ebCond">${conds.map((c) => `<option value="${c.value}" ${c.value === it.condition ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select></div>
+      </div>
+      <label>Item specifics</label>
+      <div class="filters" id="ebAspects">${aspectInputs(it.aspects, null)}</div>
+      <p><button class="btn small ghost" id="ebLoadAspects" type="button">Load specifics for this category</button></p>
+      <label>Description</label>
+      <textarea id="ebDesc" rows="7" style="width:100%">${esc(it.description || '')}</textarea>
+      <p><button class="btn small ghost" id="ebDescTpl" type="button">Insert description template</button></p>
+      <label>Images (first image is the gallery photo)</label>
+      <div id="ebImgs"></div>
+      <div class="filters"><div class="f grow"><label>Add image by URL</label><input id="ebImgUrl" placeholder="https://…"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn small" id="ebImgAdd" type="button">Add</button></div>
+      <div class="f"><label>…or upload a file (≤700 KB)</label><input id="ebImgFile" type="file" accept="image/*"></div></div>
+      <label>Policies (from the connected account)</label>
+      <div class="filters">
+        <div class="f"><label>Fulfillment</label><select id="ebPolF"><option value="">— choose —</option></select></div>
+        <div class="f"><label>Payment</label><select id="ebPolP"><option value="">— choose —</option></select></div>
+        <div class="f"><label>Returns</label><select id="ebPolR"><option value="">— choose —</option></select></div>
+        <div class="f"><label>&nbsp;</label><button class="btn small ghost" id="ebLoadPol" type="button">Load policies</button></div>
+      </div>
+      <div id="ebBuildOut"></div>
+      <p style="margin-top:14px"><button class="btn" id="ebSave" type="button">Save draft</button>
+      <button class="btn ghost" id="ebPreviewBtn" type="button">Preview listing</button></p>
+      <div id="ebPreview"></div>
+      </div>`;
+      renderImages();
+      wireBuilder();
+      if (policies) fillPolicies();
+      wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (e) { wrap.innerHTML = errBox(e); }
+  }
+  function renderImages() {
+    const box = $('#ebImgs');
+    if (!box || !current) return;
+    box.innerHTML = (current.images || []).length ? `<div class="rowflex" style="flex-wrap:wrap;gap:10px">${current.images.map((im, i) => `<span style="display:inline-block;text-align:center">${im.url ? `<img class="thumb" style="width:74px;height:74px;object-fit:cover" src="${esc(im.url)}" alt="">` : '🖼️'}<br><button class="btn small ghost" data-ebimgdel="${i}" type="button">Remove</button></span>`).join('')}</div>`
+      : '<p class="small muted">No images yet — add at least one before publishing.</p>';
+    box.querySelectorAll('[data-ebimgdel]').forEach((btn) => btn.addEventListener('click', async () => {
+      try {
+        const r = await api(`/api/ebay/listings/${current.id}/images/${btn.getAttribute('data-ebimgdel')}`, { method: 'DELETE' });
+        current = r.item; renderImages();
+      } catch (e) { alert(e.message); }
+    }));
+  }
+  function fillPolicies() {
+    if (!policies || !current) return;
+    const fill = (sel, list, cur) => {
+      const el = $(sel);
+      if (!el) return;
+      el.innerHTML = '<option value="">— choose —</option>' + list.map((p) => `<option value="${esc(p.id)}" ${p.id === cur ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    };
+    fill('#ebPolF', policies.fulfillment || [], current.fulfillmentPolicyId);
+    fill('#ebPolP', policies.payment || [], current.paymentPolicyId);
+    fill('#ebPolR', policies.return || [], current.returnPolicyId);
+  }
+  function wireBuilder() {
+    const out = () => $('#ebBuildOut');
+    $('#ebTitle').addEventListener('input', (e) => { $('#ebTitleCount').textContent = e.target.value.length; });
+    $('#ebSeo').addEventListener('click', async () => {
+      try {
+        await saveDraft(true);
+        const r = await api(`/api/ebay/listings/${current.id}/title`, { method: 'POST', body: JSON.stringify({ keyword: $('#ebKeyword').value.trim(), brand: $('#ebBrand').value.trim() }) });
+        $('#ebTitle').value = r.title;
+        $('#ebTitleCount').textContent = r.length;
+        out().innerHTML = '<div class="ok">SEO title generated — review it, then Save draft.</div>';
+      } catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebCatSuggest').addEventListener('click', async () => {
+      const q = $('#ebTitle').value.trim() || $('#ebKeyword').value.trim();
+      if (!q) { out().innerHTML = errBox(new Error('Enter a title or keyword first.')); return; }
+      try {
+        const r = await api(`/api/ebay/research/categories?q=${encodeURIComponent(q)}`);
+        $('#ebCatOut').innerHTML = (r.categories || []).length
+          ? `<p class="small">${r.categories.map((c, i) => `<button class="btn small ghost" data-ebcat="${i}" type="button">${esc(c.path || c.categoryName)}</button>`).join(' ')}</p>`
+          : '<p class="small muted">No category suggestions returned.</p>';
+        $('#ebCatOut').querySelectorAll('[data-ebcat]').forEach((btn) => btn.addEventListener('click', () => {
+          const c = r.categories[Number(btn.getAttribute('data-ebcat'))];
+          $('#ebCatId').value = c.categoryId;
+          $('#ebCatName').value = c.categoryName;
+        }));
+      } catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebLoadAspects').addEventListener('click', async () => {
+      const catId = $('#ebCatId').value.trim();
+      if (!catId) { out().innerHTML = errBox(new Error('Choose a category first.')); return; }
+      try {
+        const r = await api(`/api/ebay/research/aspects?categoryId=${encodeURIComponent(catId)}`);
+        $('#ebAspects').innerHTML = aspectInputs(collectAspects(), r.aspects);
+      } catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebDescTpl').addEventListener('click', async () => {
+      try {
+        await saveDraft(true);
+        const r = await api(`/api/ebay/listings/${current.id}/description-template`, { method: 'POST', body: '{}' });
+        $('#ebDesc').value = r.description;
+      } catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebImgAdd').addEventListener('click', async () => {
+      const url = $('#ebImgUrl').value.trim();
+      if (!url) return;
+      try {
+        const r = await api(`/api/ebay/listings/${current.id}/images`, { method: 'POST', body: JSON.stringify({ url }) });
+        current = r.item; $('#ebImgUrl').value = ''; renderImages();
+      } catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebImgFile').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const dataBase64 = String(reader.result).split(',')[1] || '';
+          const r = await api(`/api/ebay/listings/${current.id}/images/upload`, { method: 'POST', body: JSON.stringify({ filename: file.name, contentType: file.type, dataBase64 }) });
+          current = r.item; renderImages();
+        } catch (err) { out().innerHTML = errBox(err); }
+      };
+      reader.readAsDataURL(file);
+    });
+    $('#ebLoadPol').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/ebay/policies');
+        policies = r.policies;
+        fillPolicies();
+        out().innerHTML = '<div class="ok">Policies loaded from the connected account.</div>';
+      } catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebSave').addEventListener('click', async () => {
+      try { await saveDraft(false); out().innerHTML = '<div class="ok">Draft saved.</div>'; loadListings(); }
+      catch (e) { out().innerHTML = errBox(e); }
+    });
+    $('#ebPreviewBtn').addEventListener('click', async () => {
+      try { await saveDraft(false); renderPreview(); }
+      catch (e) { out().innerHTML = errBox(e); }
+    });
+  }
+  async function saveDraft(silent) {
+    const price = $('#ebPrice').value === '' ? null : Math.round(Number($('#ebPrice').value) * 100);
+    const aspects = collectAspects();
+    const brand = $('#ebBrand').value.trim();
+    if (brand) aspects.Brand = [brand];
+    const r = await api(`/api/ebay/listings/${current.id}`, { method: 'PUT', body: JSON.stringify({
+      title: $('#ebTitle').value.trim(),
+      categoryId: $('#ebCatId').value.trim() || null,
+      categoryName: $('#ebCatName').value.trim() || null,
+      condition: $('#ebCond').value,
+      priceCents: price,
+      quantity: Number($('#ebQty').value) || 1,
+      description: $('#ebDesc').value,
+      aspects,
+      fulfillmentPolicyId: $('#ebPolF').value || null,
+      paymentPolicyId: $('#ebPolP').value || null,
+      returnPolicyId: $('#ebPolR').value || null,
+    }) });
+    current = r.item;
+    if (!silent) loadListings();
+    return current;
+  }
+  function renderPreview() {
+    const it = current;
+    const box = $('#ebPreview');
+    const specRows = Object.entries(it.aspects || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc((Array.isArray(v) ? v : [v]).join(', '))}</td></tr>`).join('');
+    box.innerHTML = `<div class="card" style="margin-top:16px;border:2px solid var(--line)"><h3 style="margin-top:0">Preview — exactly what will be sent to eBay</h3>
+      ${it.images && it.images.length ? `<p>${it.images.map((im) => im.url ? `<img class="thumb" style="width:96px;height:96px;object-fit:cover;margin-right:8px" src="${esc(im.url)}" alt="">` : '').join('')}</p>` : '<p class="small muted">No images.</p>'}
+      <h3>${esc(it.title)}</h3>
+      <p class="price">${money(it.priceCents)} · Qty ${num(it.quantity || 1)} · ${esc(it.conditionLabel || it.condition)}</p>
+      <p class="small muted">Category: ${esc(it.categoryName || '—')} (${esc(it.categoryId || '—')}) · Policies: fulfillment ${it.fulfillmentPolicyId ? '✓' : '✗'} · payment ${it.paymentPolicyId ? '✓' : '✗'} · returns ${it.returnPolicyId ? '✓' : '✗'}</p>
+      ${specRows ? `<div class="tbl-wrap"><table class="tbl"><tbody>${specRows}</tbody></table></div>` : ''}
+      <pre style="white-space:pre-wrap;font:inherit" class="small">${esc(it.description || '')}</pre>
+      <div id="ebPubOut"></div>
+      <p style="margin-top:12px">${it.previewFresh
+        ? '<span class="badge up">Preview confirmed</span>'
+        : '<button class="btn" id="ebConfirm" type="button">I have reviewed this preview — confirm</button>'}
+      <button class="btn" id="ebPublish" type="button" ${it.previewFresh ? '' : 'disabled'}>Publish to client's eBay</button></p>
+      <p class="small muted">Publishing is final: the listing goes live on the client's store. Any edit after confirming requires a fresh preview confirmation.</p></div>`;
+    const confirmBtn = $('#ebConfirm');
+    if (confirmBtn) confirmBtn.addEventListener('click', async () => {
+      try {
+        const r = await api(`/api/ebay/listings/${it.id}/preview-confirm`, { method: 'POST', body: '{}' });
+        current = r.item;
+        renderPreview();
+      } catch (e) { $('#ebPubOut').innerHTML = errBox(e); }
+    });
+    $('#ebPublish').addEventListener('click', async () => {
+      if (!confirm(`Publish “${it.title}” to the client's eBay store now?`)) return;
+      const pubOut = $('#ebPubOut');
+      pubOut.innerHTML = '<p class="muted">Publishing…</p>';
+      try {
+        const r = await api(`/api/ebay/listings/${it.id}/publish`, { method: 'POST', body: '{}' });
+        current = r.item;
+        pubOut.innerHTML = `<div class="ok">Live on eBay! <a href="${esc(r.item.listingUrl)}" target="_blank" rel="noopener">${esc(r.item.listingUrl)}</a></div>`
+          + (r.warnings && r.warnings.length ? `<div class="notice">${r.warnings.map(esc).join('<br>')}</div>` : '');
+        loadListings();
+        loadConn();
+      } catch (e) { pubOut.innerHTML = errBox(e); }
+    });
+  }
+
+  loadConn();
+  loadListings();
+}
+
 /* ------------------------------- watchlist -------------------------------- */
 function changeBadge(changeCents) {
   if (changeCents == null) return '';
@@ -1611,7 +2002,7 @@ async function adminGate() {
 }
 function adminTabs(active) {
   const t = (h, label) => `<a href="#/admin/${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
-  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('discounts', 'Discounts')}${t('site', 'Site')}${t('providers', 'Providers')}${t('arbitrage', 'Arbitrage')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
+  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('discounts', 'Discounts')}${t('site', 'Site')}${t('providers', 'Providers')}${t('arbitrage', 'Arbitrage')}${t('ebay', 'eBay')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
   <p class="small muted">Admin: ${esc(adminMe || '')} · <a href="#" id="adminOut">Log out</a></p>`;
 }
 function wireAdminOut() {
@@ -1629,6 +2020,9 @@ async function adminStatsPage() {
       <div class="kpi"><span>Live calls (month)</span><b>${num(s.liveCallsThisMonth)}</b></div>
       <div class="kpi"><span>Watchlist items</span><b>${num(s.watchlistItems)}</b></div>
       <div class="kpi"><span>Arbitrage watch</span><b>${num(s.arbitrageWatchItems || 0)}</b></div>
+      <div class="kpi"><span>eBay drafts</span><b>${num(s.ebayDrafts || 0)}</b></div>
+      <div class="kpi"><span>eBay live listings</span><b>${num(s.ebayLiveListings || 0)}</b></div>
+      <div class="kpi"><span>eBay store</span><b>${s.ebayConnected ? 'connected' : '—'}</b></div>
       <div class="kpi"><span>Pending plan requests</span><b>${num(s.pendingPlanRequests)}</b></div></div>
       <div class="card"><h3>Data providers</h3>${s.providers.map((p) => `<p>${esc(p.name)}: <b>${p.configured ? 'connected' : 'not connected'}</b></p>`).join('')}
       <p style="margin-top:10px"><a class="btn small" href="#/admin/providers">Manage providers</a></p></div>`;
@@ -1947,6 +2341,73 @@ async function adminArbitragePage() {
     });
   } catch (e) { $('#ac').innerHTML = errBox(e); }
 }
+async function adminEbayPage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('ebay')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const r = await api('/api/admin/ebay');
+    const s = r.settings || {};
+    const c = r.connection || {};
+    $('#ac').innerHTML = `<div class="kpis">
+      <div class="kpi"><span>Listing drafts</span><b>${num(r.usage.drafts || 0)}</b></div>
+      <div class="kpi"><span>Live listings</span><b>${num(r.usage.live || 0)}</b></div>
+      <div class="kpi"><span>Developer keys</span><b>${r.keysConfigured ? 'set' : 'missing'}</b></div>
+      <div class="kpi"><span>Client store</span><b>${c.connected ? 'connected' : '—'}</b></div></div>
+      <div class="card"><h3>Client store connection</h3>
+      ${c.connected
+        ? `<p>Connected eBay account: <b>${esc(c.username || '—')}</b> · since ${esc(String(c.connectedAt || '').slice(0, 16).replace('T', ' '))} · ${esc(c.env || 'production')}</p>
+           <p class="small muted">Tokens are stored server-side only and are never shown. Disconnecting revokes Lumza's access; the client's listings on eBay are not touched.</p>
+           <p><button class="btn small danger" id="ebDisconnect" type="button">Disconnect store</button></p>`
+        : `<p class="muted">No client store is connected yet.</p>
+           <p class="small muted">${r.keysConfigured
+             ? 'Generate the authorization link and send it to the store owner — they sign in on eBay\'s own page and grant access. No password is ever shared.'
+             : 'First add the eBay developer keys in <a href="#/admin/providers">Admin → Providers → eBay</a> (the step-by-step guide is there).'}</p>
+           ${r.keysConfigured ? '<p><button class="btn small" id="ebLinkBtn" type="button">Get client authorization link</button></p><div id="ebLinkOut"></div>' : ''}`}
+      <div id="ebAdminOut"></div></div>
+      <form id="ebSet" class="card" style="margin-top:14px"><h3>Default listing preferences</h3>
+      <div class="formrow">
+        <label>Default condition<select name="defaultCondition">${(r.conditions || []).map((x) => `<option value="${x.value}" ${x.value === s.defaultCondition ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></label>
+        <label>Default quantity<input name="defaultQuantity" type="number" min="1" max="10000" step="1" value="${s.defaultQuantity}"></label>
+        <label>SEO title template<select name="titleTemplate">
+          <option value="keyword-first" ${s.titleTemplate === 'keyword-first' ? 'selected' : ''}>Keyword first, then brand</option>
+          <option value="brand-first" ${s.titleTemplate === 'brand-first' ? 'selected' : ''}>Brand first, then keyword</option></select></label>
+        <label>Marketplace<input name="marketplaceId" value="${esc(s.marketplaceId || 'EBAY_US')}"></label>
+      </div>
+      <p class="small muted">Handling time, shipping, payment and returns come from the connected account's own eBay policies, chosen per listing at publish time — they are never invented here. The RuName redirect URL to paste in the eBay developer portal is: <span class="mono">${esc(r.callbackUrl)}</span></p>
+      <button class="btn" type="submit">Save settings</button><div id="ebSetOut"></div></form>`;
+    const linkBtn = $('#ebLinkBtn');
+    if (linkBtn) linkBtn.addEventListener('click', async () => {
+      const out = $('#ebLinkOut');
+      out.innerHTML = '<p class="muted small">Preparing…</p>';
+      try {
+        const lr = await api('/api/ebay/connect-url');
+        out.innerHTML = `<div class="filters"><div class="f grow"><label>Send this link to the client</label><input id="ebLink" readonly value="${esc(lr.url)}"></div>
+          <div class="f"><label>&nbsp;</label><button class="btn small" id="ebCopy" type="button">Copy link</button></div></div>
+          <p class="small muted">The link expires in 30 minutes and works once.</p>`;
+        $('#ebCopy').addEventListener('click', () => { const i = $('#ebLink'); i.select(); document.execCommand('copy'); $('#ebCopy').textContent = 'Copied ✓'; });
+      } catch (e) { out.innerHTML = errBox(e); }
+    });
+    const disc = $('#ebDisconnect');
+    if (disc) disc.addEventListener('click', async () => {
+      if (!confirm('Disconnect the client eBay store from Lumza?')) return;
+      try { await api('/api/admin/ebay/disconnect', { method: 'POST', body: '{}' }); adminEbayPage(); }
+      catch (e) { $('#ebAdminOut').innerHTML = errBox(e); }
+    });
+    $('#ebSet').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      try {
+        await api('/api/admin/ebay-settings', { method: 'PUT', body: JSON.stringify({ settings: {
+          defaultCondition: f.defaultCondition.value,
+          defaultQuantity: Number(f.defaultQuantity.value),
+          titleTemplate: f.titleTemplate.value,
+          marketplaceId: f.marketplaceId.value,
+        } }) });
+        $('#ebSetOut').innerHTML = '<div class="ok">eBay settings saved.</div>';
+      } catch (err) { $('#ebSetOut').innerHTML = errBox(err); }
+    });
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
 async function adminDatabasePage() {
   view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('database')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
   wireAdminOut();
@@ -2005,7 +2466,7 @@ function route() {
   if (parts[0] === 'admin-reset') return resetPage(parts[1] || '', true);
   if (parts[0] === 'admin') {
     if (!parts[1]) return adminGate();
-    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, discounts: adminDiscountsPage, site: adminSitePage, providers: adminProvidersPage, arbitrage: adminArbitragePage, database: adminDatabasePage, settings: adminSettingsPage };
+    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, discounts: adminDiscountsPage, site: adminSitePage, providers: adminProvidersPage, arbitrage: adminArbitragePage, ebay: adminEbayPage, database: adminDatabasePage, settings: adminSettingsPage };
     return (pages[parts[1]] || adminStatsPage)();
   }
   if (parts[0] === 'app') {
@@ -2015,6 +2476,7 @@ function route() {
     if (parts[1] === 'deals') return dealsPage();
     if (parts[1] === 'calculator') return calculatorPage();
     if (parts[1] === 'arbitrage') return arbitragePage();
+    if (parts[1] === 'ebay') return ebayPage();
     if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
     if (parts[1] === 'ppc') return ppcPage();
     if (parts[1] === 'reports') return reportsPage();

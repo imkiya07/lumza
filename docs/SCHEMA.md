@@ -255,6 +255,48 @@ empty results are never cached, so a later search retries the source.
 `checked_at`. Shown in Admin → Arbitrage so the owner can see when a
 source is being blocked and a reader-proxy key would help.
 
+## eBay module — `lib/ebay.js`
+
+Connection, research and auto-listing for a CLIENT's eBay store
+(Imran's VA work). The store connects through eBay's official OAuth
+consent flow — the owner signs in on eBay's own page; no password is
+collected. Developer keys live in `app_settings` 'providers' under
+`ebay` (Admin → Providers, admin-only, secrets masked as
+`{ set, last4 }` like every provider). Default listing preferences
+live in `app_settings` 'ebay_settings' (default condition/quantity,
+SEO title template, marketplace).
+
+### `app_settings` 'ebay_connection' — the store's OAuth tokens
+JSON: `accessToken`, `accessExpiresAt` (ms epoch), `refreshToken`,
+`refreshExpiresAt`, `username`, `connectedAt`, `env`. SERVER-SIDE
+ONLY: no API response ever includes the token values — routes expose
+just `{ connected, username, connectedAt, env }`
+(`ebayLib.publicConnection`). The single-use OAuth `state` lives in
+`app_settings` 'ebay_oauth_state' and is consumed by the callback.
+
+### `ebay_listings` — listing drafts → live listings
+`id` INTEGER PK · `owner_id` INTEGER NOT NULL REFERENCES `users(id)`
+(the VA user who built the draft) · `source_type`
+(`research` | `manual` | `arbitrage`) · `source_ref` (Browse itemId
+or ASIN the draft came from) · `sku` TEXT NOT NULL (Lumza-generated,
+UNIQUE per owner — the Sell Inventory SKU) · `title` (≤140 chars,
+eBay limit) · `category_id` / `category_name` (Taxonomy) ·
+`condition` (eBay condition enum) · `price_cents` · `quantity` ·
+`description` · `aspects_json` (item specifics, name → [values]) ·
+`images_json` (`[{type:'url',url} | {type:'file',name,url}]`;
+uploaded files live in `DATA_DIR/ebay-images/` under random hex
+names and are pushed to eBay's media API at publish, after which the
+row stores the eBay-hosted URLs) · `fulfillment_policy_id` /
+`payment_policy_id` / `return_policy_id` (the connected account's
+own Sell Account policies, chosen per listing) · `status`
+(`draft` | `live` | `ended` | `error`) · `preview_confirmed_at`
+(publishing requires it to be at/after `updated_at` — any edit
+un-confirms the preview) · `offer_id` / `listing_id` /
+`listing_url` (set by the publish flow) · `last_error` ·
+`last_synced_at` · `created_at` / `updated_at`.
+Index: `idx_ebay_listings_user (owner_id)`. Deleting a customer
+deletes their drafts with the rest of their data.
+
 ## Foreign keys & integrity
 
 Foreign keys are declared where the model implies them
@@ -263,7 +305,7 @@ Foreign keys are declared where the model implies them
 UNIQUE constraints listed above. SQLite foreign-key *enforcement* is
 not switched on; cascading is explicit in code instead — deleting a
 customer deletes their watchlist, arbitrage watch rows, arbitrage
-manual prices, tracked ASINs, search calls, code
+manual prices, eBay listing drafts, tracked ASINs, search calls, code
 redemptions and sessions first (`DELETE /api/admin/customers/:id`). Snapshot tables
 (`asin_snapshots`, `offer_snapshots`) deliberately have **no** user
 FK: they are marketplace facts that outlive any one customer's

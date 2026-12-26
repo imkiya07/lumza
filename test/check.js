@@ -58,6 +58,38 @@ const ADS_CREDS = {
 };
 const BD_CREDS = { apiToken: 'bd-token-xyz', datasetId: 'gd_l7q7dkf244hwjntr0' };
 
+/* ------------------------- eBay module fixtures -------------------------- */
+/* The child server is pointed at the same stub for every eBay host
+ * (EBAY_API_BASE / EBAY_AUTH_BASE). The stub verifies the Basic-auth
+ * header against these keys, the RuName as redirect_uri, and the
+ * Bearer token on every API family, so an auth bug fails the suite.
+ * The refresh token is split so no credential-shaped literal sits in
+ * this file. */
+const EBAY_CREDS = { appId: 'TestApp-PRD-1234', certId: 'PRD-cert-secret-5678', ruName: 'Imran_Sayeed-test-runame' };
+const EBAY_REFRESH = 'ebay-refresh-' + 'token-9999';
+let lastEbayTokenBody = null;
+let lastEbayInventoryItem = null;
+let lastEbayOffer = null;
+let lastEbayImageFromUrl = null;
+const EBAY_BROWSE_ITEMS = [
+  { itemId: 'v1|111|0', title: 'LED Headlight Bulbs 9005 HB3 High Beam 6000K White Pair', price: { value: '29.99', currency: 'USD' }, condition: 'New', image: { imageUrl: 'https://i.ebayimg.com/images/g/a/s-l500.jpg' }, itemWebUrl: 'https://www.ebay.com/itm/111', shippingOptions: [{ shippingCost: { value: '0.00', currency: 'USD' } }], seller: { username: 'partseller' }, buyingOptions: ['FIXED_PRICE'] },
+  { itemId: 'v1|222|0', title: 'LED Headlight Bulbs 9005 Conversion Kit', price: { value: '24.50', currency: 'USD' }, condition: 'New', itemWebUrl: 'https://www.ebay.com/itm/222', shippingOptions: [{ shippingCost: { value: '4.99', currency: 'USD' } }] },
+];
+const EBAY_CATEGORY_SUGGESTIONS = { categorySuggestions: [
+  { category: { categoryId: '33708', categoryName: 'Headlight Bulbs' }, categoryTreeNodeAncestors: [{ categoryId: '6000', categoryName: 'eBay Motors' }, { categoryId: '33700', categoryName: 'Lighting & Lamps' }], relevancy: 'HIGH' },
+  { category: { categoryId: '174065', categoryName: 'LED Lights' }, categoryTreeNodeAncestors: [{ categoryId: '6000', categoryName: 'eBay Motors' }], relevancy: 'MEDIUM' },
+] };
+const EBAY_ASPECTS = { aspects: [
+  { localizedAspectName: 'Brand', aspectConstraint: { aspectRequired: true, aspectUsage: 'PRODUCT' }, aspectValues: [{ localizedAspectValue: 'SEALIGHT' }, { localizedAspectValue: 'AUXITO' }] },
+  { localizedAspectName: 'Bulb Size', aspectConstraint: { aspectRequired: false }, aspectValues: [{ localizedAspectValue: '9005' }, { localizedAspectValue: 'H11' }] },
+] };
+/* Insights sales: 4000 / 4500 / 5000 → median 4500, avg 4500, count 3. */
+const EBAY_INSIGHTS_SALES = [
+  { itemId: 'v1|901|0', title: 'Insights Widget Pro', lastSoldPrice: { value: '40.00', currency: 'USD' }, lastSoldDate: '2026-12-01T00:00:00.000Z', itemWebUrl: 'https://www.ebay.com/itm/901' },
+  { itemId: 'v1|902|0', title: 'Insights Widget Pro', lastSoldPrice: { value: '50.00', currency: 'USD' }, lastSoldDate: '2026-12-10T00:00:00.000Z', itemWebUrl: 'https://www.ebay.com/itm/902' },
+  { itemId: 'v1|903|0', title: 'Insights Widget Pro', lastSoldPrice: { value: '45.00', currency: 'USD' }, lastSoldDate: '2026-12-15T00:00:00.000Z', itemWebUrl: 'https://www.ebay.com/itm/903' },
+];
+
 let lastTokenBody = null;
 let lastPutCampaigns = null;
 let reportPolls = {};
@@ -353,6 +385,75 @@ const stub = http.createServer(async (req, res) => {
       }
       return json(res, 404, { message: 'reader: no route' });
     }
+    // eBay module: OAuth token endpoint (Basic auth verified).
+    if (p === '/identity/v1/oauth2/token' && req.method === 'POST') {
+      const expect = 'Basic ' + Buffer.from(`${EBAY_CREDS.appId}:${EBAY_CREDS.certId}`).toString('base64');
+      if (req.headers.authorization !== expect) return json(res, 401, { error: 'invalid_client' });
+      const body = Object.fromEntries(new URLSearchParams(await readBody(req)));
+      lastEbayTokenBody = body;
+      if (body.grant_type === 'client_credentials') {
+        if ((body.scope || '').includes('marketplace.insights')) return json(res, 200, { access_token: 'ebay-insights-token', token_type: 'Application Access Token', expires_in: 7200 });
+        return json(res, 200, { access_token: 'ebay-app-token', token_type: 'Application Access Token', expires_in: 7200 });
+      }
+      if (body.grant_type === 'authorization_code') {
+        if (body.code !== 'good-code') return json(res, 400, { error: 'invalid_grant', error_description: 'The authorization code is invalid.' });
+        if (body.redirect_uri !== EBAY_CREDS.ruName) return json(res, 400, { error: 'invalid_request', error_description: 'redirect_uri mismatch' });
+        return json(res, 200, { access_token: 'ebay-user-token', token_type: 'User Access Token', expires_in: 7200, refresh_token: EBAY_REFRESH, refresh_token_expires_in: 47304000 });
+      }
+      if (body.grant_type === 'refresh_token') {
+        if (body.refresh_token !== EBAY_REFRESH) return json(res, 400, { error: 'invalid_grant' });
+        return json(res, 200, { access_token: 'ebay-user-token-2', token_type: 'User Access Token', expires_in: 7200 });
+      }
+      return json(res, 400, { error: 'unsupported_grant_type' });
+    }
+    if (p === '/identity/v1/oauth2/revoke' && req.method === 'POST') { await readBody(req); return json(res, 200, {}); }
+    if (p === '/commerce/identity/v1/user/') {
+      const a = req.headers.authorization;
+      if (a !== 'Bearer ebay-user-token' && a !== 'Bearer ebay-user-token-2') return json(res, 401, { errors: [{ message: 'bad user token' }] });
+      return json(res, 200, { username: 'clientautostore', userId: 'u123' });
+    }
+    if (p === '/buy/browse/v1/item_summary/search') {
+      if (req.headers.authorization !== 'Bearer ebay-app-token') return json(res, 401, { errors: [{ message: 'bad app token' }] });
+      return json(res, 200, { total: 2, itemSummaries: EBAY_BROWSE_ITEMS });
+    }
+    if (p === '/buy/marketplace_insights/v1_beta/item_sales/search') {
+      if (req.headers.authorization !== 'Bearer ebay-insights-token') return json(res, 403, { errors: [{ message: 'scope not granted' }] });
+      if (!/insights/i.test(u.searchParams.get('q') || '')) return json(res, 403, { errors: [{ message: 'not for this query' }] });
+      return json(res, 200, { itemSales: EBAY_INSIGHTS_SALES });
+    }
+    if (p.endsWith('/get_category_suggestions')) {
+      if (req.headers.authorization !== 'Bearer ebay-app-token') return json(res, 401, { errors: [{ message: 'bad app token' }] });
+      return json(res, 200, EBAY_CATEGORY_SUGGESTIONS);
+    }
+    if (p.endsWith('/get_item_aspects_for_category')) {
+      if (req.headers.authorization !== 'Bearer ebay-app-token') return json(res, 401, { errors: [{ message: 'bad app token' }] });
+      return json(res, 200, EBAY_ASPECTS);
+    }
+    if (p.startsWith('/sell/account/v1/')) {
+      const a = req.headers.authorization;
+      if (a !== 'Bearer ebay-user-token' && a !== 'Bearer ebay-user-token-2') return json(res, 401, { errors: [{ message: 'bad user token' }] });
+      if (p === '/sell/account/v1/fulfillment_policy') return json(res, 200, { fulfillmentPolicies: [{ fulfillmentPolicyId: 'FP-1', name: 'Standard 3-5 days' }] });
+      if (p === '/sell/account/v1/payment_policy') return json(res, 200, { paymentPolicies: [{ paymentPolicyId: 'PP-1', name: 'Managed payments' }] });
+      if (p === '/sell/account/v1/return_policy') return json(res, 200, { returnPolicies: [{ returnPolicyId: 'RP-1', name: '30 days returns' }] });
+      return json(res, 404, { errors: [{ message: p }] });
+    }
+    if (p.startsWith('/sell/inventory/v1/')) {
+      const a = req.headers.authorization;
+      if (a !== 'Bearer ebay-user-token' && a !== 'Bearer ebay-user-token-2') return json(res, 401, { errors: [{ message: 'bad user token' }] });
+      const invPut = /^\/sell\/inventory\/v1\/inventory_item\/([^/]+)$/.exec(p);
+      if (invPut && req.method === 'PUT') { await readBody(req); lastEbayInventoryItem = { sku: decodeURIComponent(invPut[1]) }; res.writeHead(204); return res.end(); }
+      const ciu = /^\/sell\/inventory\/v1\/inventory_item\/([^/]+)\/create_image_from_url$/.exec(p);
+      if (ciu && req.method === 'POST') { const b = JSON.parse(await readBody(req)); lastEbayImageFromUrl = b.imageUrl; return json(res, 200, { imageUrl: 'https://i.ebayimg.com/images/g/hosted/s-l1600.jpg' }); }
+      const cif = /^\/sell\/inventory\/v1\/inventory_item\/([^/]+)\/create_image_from_file$/.exec(p);
+      if (cif && req.method === 'POST') { await readBody(req); return json(res, 200, { imageUrl: 'https://i.ebayimg.com/images/g/uploaded/s-l1600.jpg' }); }
+      if (p === '/sell/inventory/v1/offer' && req.method === 'POST') { lastEbayOffer = JSON.parse(await readBody(req)); return json(res, 200, { offerId: 'OFFER-1' }); }
+      const pub = /^\/sell\/inventory\/v1\/offer\/([^/]+)\/publish$/.exec(p);
+      if (pub && req.method === 'POST') { await readBody(req); return json(res, 200, { listingId: '123456789012' }); }
+      const offerIdPath = /^\/sell\/inventory\/v1\/offer\/([^/]+)$/.exec(p);
+      if (offerIdPath && req.method === 'GET') return json(res, 200, { offerId: decodeURIComponent(offerIdPath[1]), status: 'PUBLISHED', listing: { listingId: '123456789012' } });
+      if (offerIdPath && req.method === 'PUT') { await readBody(req); return json(res, 200, {}); }
+      return json(res, 404, { errors: [{ message: p }] });
+    }
     // Bright Data
     if (p === '/datasets/v3/trigger' && req.method === 'POST') {
       if (req.headers.authorization !== `Bearer ${BD_CREDS.apiToken}`) return json(res, 401, { message: 'bad token' });
@@ -416,6 +517,8 @@ async function main() {
       EBAY_BASE: stubBase,
       WALMART_BASE: stubBase,
       READER_PROXY_BASE: stubBase,
+      EBAY_API_BASE: stubBase,
+      EBAY_AUTH_BASE: stubBase,
       ADS_REPORT_POLL_MS: '0',
       BD_POLL_MS: '0',
       EXPOSE_RESET_TOKEN: '1',
@@ -1132,6 +1235,170 @@ async function main() {
       admDb.json.tables.arbitrage_watch === 1 && admDb.json.tables.arbitrage_manual === 1, admDb.json.tables);
     const arbDel = await call('customer', 'DELETE', `/api/arbitrage/watchlist/${arbWatchId}`);
     check('arbitrage watchlist: delete works', arbDel.json.ok === true, arbDel.json);
+
+    // ---- eBay module (lib/ebay.js): pure helpers ----
+    const ebayLibT = require('../lib/ebay');
+    const consent = ebayLibT.consentUrl(EBAY_CREDS, 'state123');
+    check('ebay consent URL: auth host, client_id, RuName redirect, sell scopes, state',
+      consent.startsWith('https://auth.ebay.com/oauth2/authorize?')
+      && consent.includes(`client_id=${encodeURIComponent(EBAY_CREDS.appId)}`)
+      && consent.includes(`redirect_uri=${encodeURIComponent(EBAY_CREDS.ruName)}`)
+      && consent.includes(encodeURIComponent('https://api.ebay.com/oauth/api_scope/sell.inventory'))
+      && consent.includes(encodeURIComponent('https://api.ebay.com/oauth/api_scope/sell.account'))
+      && consent.includes('state=state123'), consent);
+    const seo1 = ebayLibT.buildSeoTitle({ keyword: 'LED Headlight Bulbs', brand: 'SEALIGHT', title: 'LED HEADLIGHT BULBS 9005 HB3 SUPER BRIGHT WHITE LIGHT', aspects: { 'Bulb Size': ['9005'], Make: ['Honda'] } });
+    check('seo title: keyword-first, ≤140 chars, words deduped, ALL-CAPS normalized',
+      seo1.startsWith('LED Headlight Bulbs') && seo1.length <= 140 && !/HEADLIGHT/.test(seo1) && seo1.includes('9005') && seo1.includes('Sealight') && !seo1.includes('SEALIGHT'), seo1);
+    const seoLong = ebayLibT.buildSeoTitle({ title: 'word '.repeat(60).trim() });
+    check('seo title: long input truncated at a word boundary ≤140',
+      seoLong.length <= 140 && !seoLong.endsWith(' '), seoLong.length);
+    check('ebay parsers: browse / taxonomy / aspects / policies shapes',
+      ebayLibT.parseBrowseItems({ itemSummaries: EBAY_BROWSE_ITEMS })[1].shippingCents === 499
+      && ebayLibT.parseCategorySuggestions(EBAY_CATEGORY_SUGGESTIONS)[0].path === 'eBay Motors > Lighting & Lamps > Headlight Bulbs'
+      && ebayLibT.parseAspects(EBAY_ASPECTS)[0].required === true
+      && ebayLibT.parsePolicies({ fulfillmentPolicies: [{ fulfillmentPolicyId: 'FP-1', name: 'X' }] }, 'fulfillmentPolicies', 'fulfillmentPolicyId')[0].id === 'FP-1');
+
+    // ---- eBay publish gating, stage 1: no developer keys yet ----
+    const preDraft = await call('customer', 'POST', '/api/ebay/listings', { title: 'Gate Test Widget', priceCents: 1999, categoryId: '33708', images: [{ type: 'url', url: 'https://i.ebayimg.com/images/g/a/s-l500.jpg' }] });
+    check('ebay draft created (201, draft, generated SKU)',
+      preDraft.status === 201 && preDraft.json.item.status === 'draft' && /^LZ/.test(preDraft.json.item.sku), preDraft.json);
+    const prePub = await call('customer', 'POST', `/api/ebay/listings/${preDraft.json.item.id}/publish`, {});
+    check('publish refused: developer keys missing',
+      prePub.status === 400 && prePub.json.code === 'EBAY_KEYS_MISSING', prePub.json);
+
+    // ---- Admin saves the developer keys (masked like every provider) ----
+    await call('admin', 'PUT', '/api/admin/providers', { providers: { ebay: { appId: EBAY_CREDS.appId, certId: EBAY_CREDS.certId, ruName: EBAY_CREDS.ruName, env: 'production' } } });
+    const admProvE = await call('admin', 'GET', '/api/admin/providers');
+    const ebayDef = admProvE.json.providers.find((p) => p.id === 'ebay');
+    const certField = ebayDef && ebayDef.fields.find((f) => f.key === 'certId');
+    check('ebay provider: configured, cert masked (last4 only, value never returned)',
+      !!ebayDef && ebayDef.configured === true && certField.set === true && certField.last4 === '5678'
+      && !JSON.stringify(admProvE.json).includes(EBAY_CREDS.certId), certField);
+    const siteE = await call(null, 'GET', '/api/site');
+    check('ebay provider is admin-only (absent from the customer provider list)',
+      !siteE.json.providers.some((p) => p.id === 'ebay'), siteE.json.providers.map((p) => p.id));
+    const ebayTestR = await call('admin', 'POST', '/api/admin/providers/ebay/test');
+    check('ebay provider test: application token minted against the stub',
+      ebayTestR.status === 200 && ebayTestR.json.ok === true, ebayTestR.json);
+
+    // ---- Publish gating, stage 2: keys set, store not connected ----
+    const st0 = await call('customer', 'GET', '/api/ebay/status');
+    check('ebay status: keys configured, store not connected, no secrets',
+      st0.json.keysConfigured === true && st0.json.connection.connected === false
+      && !JSON.stringify(st0.json).includes(EBAY_CREDS.certId), st0.json);
+    const ncPub = await call('customer', 'POST', `/api/ebay/listings/${preDraft.json.item.id}/publish`, {});
+    check('publish refused: no client account connected',
+      ncPub.status === 400 && ncPub.json.code === 'EBAY_NOT_CONNECTED', ncPub.json);
+
+    // ---- OAuth consent flow: link → wrong state → real callback ----
+    const cu = await call('customer', 'GET', '/api/ebay/connect-url');
+    check('connect-url: consent URL carries the RuName + a single-use state',
+      cu.status === 200 && cu.json.url.includes('/oauth2/authorize')
+      && cu.json.url.includes(encodeURIComponent(EBAY_CREDS.ruName)) && /state=[a-f0-9]{48}/.test(cu.json.url), cu.json);
+    const cbBad = await fetch(`http://127.0.0.1:${appPort}/api/ebay/callback?code=good-code&state=wrongstate`);
+    check('callback with a wrong state is rejected', cbBad.status === 400, cbBad.status);
+    const cu2 = await call('customer', 'GET', '/api/ebay/connect-url');
+    const state2 = /state=([a-f0-9]+)/.exec(cu2.json.url)[1];
+    const cb = await fetch(`http://127.0.0.1:${appPort}/api/ebay/callback?code=good-code&state=${state2}`);
+    const cbHtml = await cb.text();
+    check('callback: code exchanged, friendly success page shown',
+      cb.status === 200 && cbHtml.includes('connected'), cb.status);
+    check('token exchange used the RuName as redirect_uri',
+      !!lastEbayTokenBody && lastEbayTokenBody.grant_type === 'authorization_code' && lastEbayTokenBody.redirect_uri === EBAY_CREDS.ruName, lastEbayTokenBody);
+    const st1 = await call('customer', 'GET', '/api/ebay/status');
+    check('ebay status: connected as the client username; tokens never exposed',
+      st1.json.connection.connected === true && st1.json.connection.username === 'clientautostore'
+      && !JSON.stringify(st1.json).includes(EBAY_REFRESH) && !JSON.stringify(st1.json).includes('ebay-user-token'), st1.json);
+
+    // ---- Research: Browse + Taxonomy + sold (Insights and fallback) ----
+    const ri = await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('insights widget'));
+    check('research: Marketplace Insights sold parsed when granted (median 4500, 3 sales, source labelled)',
+      !!ri.json.sold && ri.json.sold.source === 'marketplace_insights' && ri.json.sold.medianCents === 4500 && ri.json.sold.count === 3, ri.json.sold);
+    arbEbayPhase = 'reader'; arbReaderBlocked = false;
+    const rs = await call('customer', 'GET', '/api/ebay/research/search?q=' + encodeURIComponent('LED headlight bulbs'));
+    check('research: Browse items parsed (price 2999, free shipping, source browse)',
+      rs.status === 200 && rs.json.items.length === 2 && rs.json.items[0].priceCents === 2999 && rs.json.items[0].shippingCents === 0 && rs.json.items[0].source === 'browse', rs.json.items);
+    check('research: category suggestions parsed with ancestor path',
+      rs.json.categories.length === 2 && rs.json.categories[0].categoryId === '33708' && rs.json.categories[0].path.includes('eBay Motors'), rs.json.categories);
+    check('research: Insights not granted → sold falls back to the sold-pages route, source labelled (median 2499)',
+      !!rs.json.sold && rs.json.sold.source === 'ebay_sold_pages' && rs.json.sold.status === 'ok' && rs.json.sold.medianCents === 2499, rs.json.sold);
+    const asp = await call('customer', 'GET', '/api/ebay/research/aspects?categoryId=33708');
+    check('research: aspects parsed (Brand required, known values listed)',
+      asp.json.aspects.length === 2 && asp.json.aspects[0].name === 'Brand' && asp.json.aspects[0].required === true && asp.json.aspects[0].values.includes('SEALIGHT'), asp.json.aspects);
+    const pol = await call('customer', 'GET', '/api/ebay/policies');
+    check('policies: the connected account\'s own policies are returned',
+      pol.status === 200 && pol.json.policies.fulfillment[0].id === 'FP-1' && pol.json.policies.payment[0].id === 'PP-1' && pol.json.policies.return[0].id === 'RP-1', pol.json);
+
+    // ---- Draft → SEO title → gating stages 3+4 → mocked publish ----
+    const draft = await call('customer', 'POST', '/api/ebay/listings', { sourceType: 'research', sourceRef: 'v1|111|0', title: 'LED HEADLIGHT BULBS 9005 HB3 SUPER BRIGHT', priceCents: 2999, categoryId: '33708', categoryName: 'Headlight Bulbs', images: [{ type: 'url', url: 'https://i.ebayimg.com/images/g/a/s-l500.jpg' }], aspects: { Brand: ['SEALIGHT'], 'Bulb Size': ['9005'] } });
+    const draftId = draft.json.item.id;
+    check('draft: created from a research result (aspects + image kept)',
+      draft.status === 201 && draft.json.item.aspects.Brand[0] === 'SEALIGHT' && draft.json.item.images.length === 1, draft.json);
+    const ttl = await call('customer', 'POST', `/api/ebay/listings/${draftId}/title`, { keyword: 'LED Headlight Bulbs' });
+    check('seo title route: keyword-first, ≤140, no caps spam',
+      ttl.json.title.startsWith('LED Headlight Bulbs') && ttl.json.length <= 140 && !/SUPER BRIGHT/.test(ttl.json.title), ttl.json);
+    await call('customer', 'PUT', `/api/ebay/listings/${draftId}`, { title: ttl.json.title });
+    const polPub = await call('customer', 'POST', `/api/ebay/listings/${draftId}/publish`, {});
+    check('publish refused: account policies not chosen',
+      polPub.status === 400 && polPub.json.code === 'EBAY_POLICIES_MISSING', polPub.json);
+    await call('customer', 'PUT', `/api/ebay/listings/${draftId}`, { fulfillmentPolicyId: 'FP-1', paymentPolicyId: 'PP-1', returnPolicyId: 'RP-1' });
+    const pvPub = await call('customer', 'POST', `/api/ebay/listings/${draftId}/publish`, {});
+    check('publish refused: preview not confirmed',
+      pvPub.status === 400 && pvPub.json.code === 'EBAY_PREVIEW_REQUIRED', pvPub.json);
+    const pvc = await call('customer', 'POST', `/api/ebay/listings/${draftId}/preview-confirm`, {});
+    check('preview confirm marks the preview fresh', pvc.json.item.previewFresh === true, pvc.json.item);
+    await call('customer', 'PUT', `/api/ebay/listings/${draftId}`, { quantity: 3 });
+    const afterEdit = await call('customer', 'GET', `/api/ebay/listings/${draftId}`);
+    check('editing a draft un-confirms its preview', afterEdit.json.item.previewFresh === false, afterEdit.json.item);
+    await call('customer', 'POST', `/api/ebay/listings/${draftId}/preview-confirm`, {});
+    const pub = await call('customer', 'POST', `/api/ebay/listings/${draftId}/publish`, {});
+    check('publish: mocked end-to-end → live with listing ID + URL',
+      pub.status === 200 && pub.json.item.status === 'live' && pub.json.item.listingId === '123456789012'
+      && pub.json.item.listingUrl === 'https://www.ebay.com/itm/123456789012', pub.json);
+    check('publish: media re-host + inventory item + offer all reached eBay (price $29.99)',
+      !!lastEbayInventoryItem && lastEbayInventoryItem.sku === pub.json.item.sku
+      && !!lastEbayOffer && lastEbayOffer.pricingSummary.price.value === '29.99'
+      && lastEbayImageFromUrl === 'https://i.ebayimg.com/images/g/a/s-l500.jpg'
+      && pub.json.item.images[0].url === 'https://i.ebayimg.com/images/g/hosted/s-l1600.jpg',
+      { lastEbayInventoryItem, lastEbayOffer, lastEbayImageFromUrl });
+    check('publish: no token ever appears in the publish response',
+      !JSON.stringify(pub.json).includes(EBAY_REFRESH) && !JSON.stringify(pub.json).includes('ebay-user-token'));
+    const sync = await call('customer', 'POST', `/api/ebay/listings/${draftId}/sync`, {});
+    check('sync: offer PUBLISHED keeps the listing live',
+      sync.status === 200 && sync.json.item.status === 'live' && sync.json.ebayStatus === 'PUBLISHED', sync.json);
+    const admEbay = await call('admin', 'GET', '/api/admin/ebay');
+    check('admin ebay: connection + usage + default settings',
+      admEbay.json.connection.username === 'clientautostore' && admEbay.json.usage.live === 1 && admEbay.json.settings.defaultCondition === 'NEW', admEbay.json);
+    const admStats2 = await call('admin', 'GET', '/api/admin/stats');
+    check('admin stats include eBay counts', admStats2.json.ebayLiveListings === 1 && admStats2.json.ebayConnected === true, admStats2.json);
+
+    // ---- Uploaded-file image → publish through the media file path ----
+    const upDraft = await call('customer', 'POST', '/api/ebay/listings', { title: 'Upload Test' });
+    const upId = upDraft.json.item.id;
+    const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]).toString('base64');
+    const up = await call('customer', 'POST', `/api/ebay/listings/${upId}/images/upload`, { filename: 'x.png', contentType: 'image/png', dataBase64: pngB64 });
+    check('image upload: stored as a file image with a served URL',
+      up.status === 201 && up.json.item.images[0].type === 'file' && up.json.item.images[0].url.startsWith('/api/ebay/images/'), up.json);
+    const imgRes = await fetch(`http://127.0.0.1:${appPort}${up.json.item.images[0].url}`);
+    check('uploaded image is served back for the preview', imgRes.status === 200, imgRes.status);
+    await call('customer', 'PUT', `/api/ebay/listings/${upId}`, { title: 'Upload Test Widget', categoryId: '33708', priceCents: 1500, fulfillmentPolicyId: 'FP-1', paymentPolicyId: 'PP-1', returnPolicyId: 'RP-1' });
+    await call('customer', 'POST', `/api/ebay/listings/${upId}/preview-confirm`, {});
+    const pub2 = await call('customer', 'POST', `/api/ebay/listings/${upId}/publish`, {});
+    check('publish with an uploaded file image: media file path → live, eBay-hosted URL stored',
+      pub2.status === 200 && pub2.json.item.status === 'live' && pub2.json.item.images[0].url === 'https://i.ebayimg.com/images/g/uploaded/s-l1600.jpg', pub2.json);
+
+    // ---- Disconnect → publish refused again; draft delete ----
+    await call('admin', 'POST', '/api/admin/ebay/disconnect', {});
+    const st2 = await call('customer', 'GET', '/api/ebay/status');
+    check('disconnect clears the connection', st2.json.connection.connected === false, st2.json.connection);
+    const dcPub = await call('customer', 'POST', `/api/ebay/listings/${preDraft.json.item.id}/publish`, {});
+    check('publish refused after disconnect',
+      dcPub.status === 400 && dcPub.json.code === 'EBAY_NOT_CONNECTED', dcPub.json);
+    const delDraft = await call('customer', 'DELETE', `/api/ebay/listings/${preDraft.json.item.id}`);
+    check('draft delete works', delDraft.json.ok === true, delDraft.json);
+    const admDb2 = await call('admin', 'GET', '/api/admin/database');
+    check('admin database lists ebay_listings with real counts',
+      admDb2.json.tables.ebay_listings === 2, admDb2.json.tables);
 
     // ---- history store/load against a throwaway DB ----
     const Database = require('libsql');
