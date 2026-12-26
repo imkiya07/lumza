@@ -38,6 +38,7 @@ const codesLib = require('./lib/codes');
 const reportsLib = require('./lib/reports');
 const offersLib = require('./lib/offers');
 const dealsLib = require('./lib/deals');
+const arbitrageLib = require('./lib/arbitrage');
 
 const PORT = process.env.PORT || 3000;
 
@@ -104,6 +105,29 @@ function saveSite(next) {
   db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('site', ?)").run(JSON.stringify(SITE));
 }
 
+/* ------------------------- arbitrage settings ------------------------------ */
+/* Arbitrage Finder thresholds (app_settings key 'arbitrage'): eBay fee
+ * %, per-order fee, shipping estimate, the opportunity bar and the
+ * eBay/Walmart fetch-cache window. Admin-editable in Admin → Arbitrage;
+ * validated by lib/arbitrage.js cleanSettings. */
+function loadArbitrageSettings() {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key='arbitrage'").get();
+  if (row) {
+    try {
+      const p = JSON.parse(row.value);
+      if (p && typeof p === 'object') return arbitrageLib.cleanSettings(p, arbitrageLib.DEFAULT_SETTINGS);
+    } catch (e) { /* fall through to defaults */ }
+  }
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('arbitrage', ?)")
+    .run(JSON.stringify(arbitrageLib.DEFAULT_SETTINGS));
+  return { ...arbitrageLib.DEFAULT_SETTINGS };
+}
+let ARB_SETTINGS = loadArbitrageSettings();
+function saveArbitrageSettings(next) {
+  ARB_SETTINGS = next;
+  db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('arbitrage', ?)").run(JSON.stringify(ARB_SETTINGS));
+}
+
 /* ---------------------------- provider settings ---------------------------- */
 /* Provider API keys live ONLY here (app_settings key 'providers'), server
  * side. API responses expose per-field {set, last4} for secrets — never
@@ -152,7 +176,11 @@ function recordProviderTest(id, result) {
   db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('provider_tests', ?)").run(JSON.stringify(PROVIDER_TESTS));
 }
 function providerStatusList() {
-  return providersLib.PROVIDER_DEFS.map((def) => ({
+  /* Customer-facing list: adminOnly providers (the Arbitrage Finder's
+   * reader proxy) are internal fetch helpers, not data sources a
+   * customer connects — they never appear here. Admin sees all of them
+   * via providerAdminList(). */
+  return providersLib.PROVIDER_DEFS.filter((def) => !def.adminOnly).map((def) => ({
     id: def.id, name: def.name, kind: def.kind,
     configured: providersLib.isConfigured(def, PROVIDER_CFG[def.id] || {}),
     testOk: PROVIDER_TESTS[def.id] ? PROVIDER_TESTS[def.id].ok : null,
@@ -367,7 +395,7 @@ app.get('/robots.txt', (req, res) => {
 });
 app.get('/sitemap.xml', (req, res) => {
   const base = publicBase(req);
-  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/finder/deals', '/#/app/calculator', '/#/app/deals', '/#/app/reports'];
+  const urls = ['/', '/#/pricing', '/#/signup', '/#/login', '/#/privacy', '/#/terms', '/#/refund', '/#/app/research', '/#/app/finder', '/#/app/finder/deals', '/#/app/calculator', '/#/app/arbitrage', '/#/app/deals', '/#/app/reports'];
   res.type('application/xml').send(
     '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     urls.map((u) => `  <url><loc>${base}${u}</loc></url>`).join('\n') + '\n</urlset>\n');
@@ -1092,6 +1120,171 @@ app.delete('/api/watchlist/:id', requireCustomer, (req, res) => {
   res.json({ ok: true });
 });
 
+/* --------------------------- Arbitrage Finder ------------------------------ */
+/* Amazon/Walmart buy price vs eBay SOLD price gap (lib/arbitrage.js).
+ * Amazon side: Lumza's OWN data first — the product index, then a live
+ * SP-API lookup (cap-counted like every other live call). eBay sold and
+ * Walmart prices are public-page fetches with an honest blocked state;
+ * the customer's manual prices are the labelled fallback. Profit is an
+ * ESTIMATE from real figures — the UI says so. */
+function readerProxyKey() {
+  const cfg = PROVIDER_CFG.readerproxy || {};
+  return typeof cfg.apiKey === 'string' && cfg.apiKey ? cfg.apiKey : null;
+}
+/* Resolve the Amazon side for a search into compare-ready candidates.
+ * Sends the response itself and returns null when a cap/Amazon error
+ * already answered the request. */
+async function arbitrageCandidates(req, res, q) {
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return null;
+  const mid = spapi.marketplaceIdOf(provider.cfg);
+  const asin = cleanAsin(q);
+  if (asin) {
+    const row = db.prepare('SELECT * FROM products WHERE marketplace_id=? AND asin=?').get(mid, asin);
+    if (row) return { candidates: [{ ...productsLib.productRowOut(row), amazonSource: 'index' }] };
+    if (!checkCap(req, res)) return null;
+    let item;
+    try {
+      item = await spapi.catalogGetItem(provider.cfg, asin);
+    } catch (e) {
+      res.status(502).json({ error: e.message || 'Amazon request failed.' });
+      return null;
+    }
+    if (!item) { res.status(404).json({ error: 'That ASIN was not found on Amazon.' }); return null; }
+    let pricing = {};
+    try { pricing = await spapi.competitivePricing(provider.cfg, [asin]); } catch (e) { pricing = {}; }
+    const p = pricing[asin] || null;
+    const merged = { ...item, priceCents: p ? p.priceCents : null, totalOffers: p ? p.totalOffers : null, bestRank: item.bestRank != null ? item.bestRank : (p ? p.bestRank : null) };
+    try { productsLib.upsertProducts(db, [productsLib.rowFromItem(merged, merged)], 'spapi', mid); } catch (e) { /* best-effort */ }
+    recordCall(req.user.id, 'spapi', asin);
+    return { candidates: [{ asin, title: item.title || '', brand: item.brand || null, imageUrl: item.imageUrl || null, priceCents: merged.priceCents, totalOffers: merged.totalOffers, bestRank: merged.bestRank, amazonSource: 'live' }] };
+  }
+  const found = productsLib.searchProducts(db, { q, pageSize: 8, sort: 'rank' });
+  if (found.items.length) {
+    return { candidates: found.items.map((it) => ({ ...it, amazonSource: 'index' })) };
+  }
+  if (!checkCap(req, res)) return null;
+  try {
+    const live = await spapi.catalogSearch(provider.cfg, q, 8);
+    let pricing = {};
+    if (live.items.length) {
+      try { pricing = await spapi.competitivePricing(provider.cfg, live.items.map((i) => i.asin)); } catch (e) { pricing = {}; }
+    }
+    const items = live.items.map((it) => {
+      const p = pricing[it.asin] || null;
+      return { ...it, priceCents: p ? p.priceCents : null, totalOffers: p ? p.totalOffers : null, bestRank: it.bestRank != null ? it.bestRank : (p ? p.bestRank : null) };
+    });
+    try { productsLib.upsertProducts(db, items.map((it) => productsLib.rowFromItem(it, it)), 'spapi', mid); } catch (e) { /* best-effort */ }
+    recordCall(req.user.id, 'spapi', q);
+    return { candidates: items.map((it) => ({ asin: it.asin, title: it.title || '', brand: it.brand || null, imageUrl: it.imageUrl || null, priceCents: it.priceCents, totalOffers: it.totalOffers, bestRank: it.bestRank, amazonSource: 'live' })) };
+  } catch (e) {
+    res.status(502).json({ error: e.message || 'Amazon request failed.' });
+    return null;
+  }
+}
+app.post('/api/arbitrage/search', requireCustomer, async (req, res) => {
+  const q = String((req.body && req.body.query) || '').trim().slice(0, 200);
+  if (!q) return res.status(400).json({ error: 'Enter a keyword or an ASIN to compare.' });
+  const resolved = await arbitrageCandidates(req, res, q);
+  if (!resolved) return;
+  const manual = arbitrageLib.manualMap(db, req.user.id);
+  const results = [];
+  for (const c of resolved.candidates.slice(0, 6)) {
+    results.push(await arbitrageLib.compareOne(db, {
+      candidate: c, settings: ARB_SETTINGS, proxyKey: readerProxyKey(), manual: manual[c.asin] || null,
+    }));
+  }
+  res.json({ query: q, results, settings: ARB_SETTINGS, calls: callState(req.user) });
+});
+app.get('/api/arbitrage/watchlist', requireCustomer, (req, res) => {
+  const plan = PLANS[plansLib.effectivePlanKey(req.user)] || PLANS.free;
+  res.json({ items: arbitrageLib.listWatch(db, req.user.id), limit: plan.watchlistLimit });
+});
+app.post('/api/arbitrage/watchlist', requireCustomer, (req, res) => {
+  const b = req.body || {};
+  const asin = cleanAsin(b.asin);
+  if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
+  const existing = db.prepare('SELECT id FROM arbitrage_watch WHERE owner_id=? AND asin=?').get(req.user.id, asin);
+  if (!existing) {
+    const plan = PLANS[plansLib.effectivePlanKey(req.user)] || PLANS.free;
+    if (arbitrageLib.countWatch(db, req.user.id) >= plan.watchlistLimit) {
+      return res.status(402).json({
+        error: `Your ${plan.name} plan watchlist holds up to ${plan.watchlistLimit} ASINs. Remove one or upgrade to save more.`,
+        code: 'WATCHLIST_LIMIT',
+      });
+    }
+  }
+  /* Profit is recomputed server-side from the raw figures — the client
+   * never gets to invent the gap it claims to have seen. */
+  const amazonCents = centsOrNull(b.amazonCents);
+  const walmartCents = centsOrNull(b.walmartCents);
+  const ebayMedianCents = centsOrNull(b.ebayMedianCents);
+  const best = arbitrageLib.bestSourceOf(amazonCents, walmartCents);
+  const math = arbitrageLib.computeGap({ ebayMedianCents, sourceCents: best.cents, settings: ARB_SETTINGS });
+  const cmp = {
+    asin, query: String(b.query || '').slice(0, 200) || null,
+    title: String(b.title || '').slice(0, 300), imageUrl: b.imageUrl ? String(b.imageUrl).slice(0, 1000) : null,
+    amazon: { priceCents: amazonCents }, walmart: { priceCents: walmartCents },
+    ebay: { medianCents: ebayMedianCents, avgCents: centsOrNull(b.ebayAvgCents), count: intOrNull(b.ebayCount), status: String(b.ebayStatus || '').slice(0, 20) || null },
+    profitCents: math.profitCents, marginPct: math.marginPct, overBar: math.overBar,
+  };
+  const id = arbitrageLib.addWatch(db, req.user.id, cmp);
+  res.status(existing ? 200 : 201).json({ item: arbitrageLib.watchRowOut(arbitrageLib.getWatch(db, req.user.id, id)), alreadySaved: !!existing });
+});
+app.post('/api/arbitrage/watchlist/:id/recheck', requireCustomer, async (req, res) => {
+  const row = arbitrageLib.getWatch(db, req.user.id, Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'Watchlist item not found.' });
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  /* Fresh Amazon price: live Pricing first (like the ASIN watchlist
+   * refresh — not cap-counted), the index row as the fallback. */
+  let amazonCents = row.amazon_last_cents;
+  let amazonSource = 'index';
+  const mid = spapi.marketplaceIdOf(provider.cfg);
+  const prow = db.prepare('SELECT * FROM products WHERE marketplace_id=? AND asin=?').get(mid, row.asin);
+  if (prow && prow.price_cents != null) amazonCents = prow.price_cents;
+  try {
+    const pricing = await spapi.competitivePricing(provider.cfg, [row.asin]);
+    const p = pricing[row.asin] || null;
+    if (p && p.priceCents != null) {
+      amazonCents = p.priceCents;
+      amazonSource = 'live';
+      try {
+        productsLib.upsertProducts(db, [productsLib.rowFromItem(
+          { asin: row.asin, title: row.title || '', brand: null, imageUrl: row.image_url, bestRank: p.bestRank },
+          { priceCents: p.priceCents, totalOffers: p.totalOffers, bestRank: p.bestRank })], 'spapi', mid);
+      } catch (e) { /* best-effort */ }
+    }
+  } catch (e) { /* index price stands */ }
+  const manual = arbitrageLib.manualMap(db, req.user.id);
+  const cmp = await arbitrageLib.compareOne(db, {
+    candidate: { asin: row.asin, title: row.title || '', imageUrl: row.image_url, priceCents: amazonCents, amazonSource },
+    settings: ARB_SETTINGS, proxyKey: readerProxyKey(), manual: manual[row.asin] || null, force: true,
+  });
+  const updated = arbitrageLib.applyRecheck(db, row, cmp);
+  res.json({ item: arbitrageLib.watchRowOut(updated), compare: cmp });
+});
+app.delete('/api/arbitrage/watchlist/:id', requireCustomer, (req, res) => {
+  if (!arbitrageLib.removeWatch(db, req.user.id, Number(req.params.id))) {
+    return res.status(404).json({ error: 'Watchlist item not found.' });
+  }
+  res.json({ ok: true });
+});
+app.get('/api/arbitrage/manual', requireCustomer, (req, res) => {
+  res.json({ manual: arbitrageLib.manualMap(db, req.user.id) });
+});
+app.post('/api/arbitrage/manual', requireCustomer, (req, res) => {
+  const b = req.body || {};
+  const asin = cleanAsin(b.asin);
+  if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
+  const entry = arbitrageLib.setManual(db, req.user.id, asin, {
+    walmartCents: dollarsToCents(b.walmartPrice),
+    ebayMedianCents: dollarsToCents(b.ebayMedianPrice),
+    ebayCount: intOrNull(b.ebayCount),
+  });
+  res.json({ asin, manual: entry });
+});
+
 /* --------------------------------- billing --------------------------------- */
 /* Manual activation only: the customer requests a plan, the admin
  * activates it after payment is arranged off-platform. No fake checkout. */
@@ -1217,9 +1410,12 @@ app.get('/api/admin/stats', requireAdmin, (req, res) => {
   const callsMonth = db.prepare("SELECT COUNT(*) AS n FROM search_calls WHERE created_at >= datetime('now','start of month')").get().n;
   const watchlistItems = db.prepare('SELECT COUNT(*) AS n FROM watchlist').get().n;
   const pendingRequests = db.prepare('SELECT COUNT(*) AS n FROM users WHERE plan_requested IS NOT NULL').get().n;
+  const arbUsage = arbitrageLib.usageStats(db);
   res.json({
     users, paidUsers, liveCallsThisMonth: callsMonth, watchlistItems,
     pendingPlanRequests: pendingRequests,
+    arbitrageWatchItems: arbUsage.watchItems,
+    arbitrageManualPrices: arbUsage.manualPrices,
     providers: providerStatusList(),
   });
 });
@@ -1233,7 +1429,7 @@ app.get('/api/admin/database', requireAdmin, (req, res) => {
     try { return db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n; } catch (e) { return null; }
   };
   const tables = {};
-  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions', 'discount_codes', 'code_redemptions']) {
+  for (const t of ['users', 'admins', 'sessions', 'password_resets', 'app_settings', 'search_calls', 'watchlist', 'tracked_asins', 'asin_snapshots', 'offer_snapshots', 'products', 'admin_actions', 'discount_codes', 'code_redemptions', 'arbitrage_watch', 'arbitrage_manual', 'arbitrage_cache', 'arbitrage_source_status']) {
     tables[t] = count(t);
   }
   let dbFileBytes = null;
@@ -1381,6 +1577,8 @@ app.post('/api/admin/customers/:id/note', requireAdmin, (req, res) => {
 app.delete('/api/admin/customers/:id', requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   db.prepare('DELETE FROM watchlist WHERE owner_id=?').run(id);
+  db.prepare('DELETE FROM arbitrage_watch WHERE owner_id=?').run(id);
+  db.prepare('DELETE FROM arbitrage_manual WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM tracked_asins WHERE user_id=?').run(id);
   db.prepare('DELETE FROM search_calls WHERE owner_id=?').run(id);
   db.prepare('DELETE FROM code_redemptions WHERE user_id=?').run(id);
@@ -1486,6 +1684,21 @@ app.put('/api/admin/site', requireAdmin, (req, res) => {
   saveSite(next);
   res.json({ site: SITE });
 });
+/* Arbitrage Finder admin (Admin → Arbitrage): thresholds, usage counts
+ * and the last eBay/Walmart fetch outcome per source. The reader-proxy
+ * key itself lives in Admin → Providers with the other credentials. */
+app.get('/api/admin/arbitrage-settings', requireAdmin, (req, res) => {
+  res.json({
+    settings: ARB_SETTINGS,
+    usage: arbitrageLib.usageStats(db),
+    sourceStatus: arbitrageLib.sourceStatus(db),
+  });
+});
+app.put('/api/admin/arbitrage-settings', requireAdmin, (req, res) => {
+  const next = arbitrageLib.cleanSettings((req.body && req.body.settings) || {}, ARB_SETTINGS);
+  saveArbitrageSettings(next);
+  res.json({ settings: ARB_SETTINGS });
+});
 app.get('/api/admin/providers', requireAdmin, (req, res) => res.json({ providers: providerAdminList() }));
 app.put('/api/admin/providers', requireAdmin, (req, res) => {
   const incoming = (req.body && req.body.providers) || {};
@@ -1511,6 +1724,7 @@ const PROVIDER_TESTERS = {
   spapi: (cfg) => spapi.testConnection(cfg),
   ads: (cfg) => adsApi.testConnection(cfg),
   brightdata: (cfg) => providersLib.brightDataTest(cfg),
+  readerproxy: (cfg) => providersLib.readerProxyTest(cfg),
 };
 app.post('/api/admin/providers/:id/test', requireAdmin, async (req, res) => {
   const tester = PROVIDER_TESTERS[req.params.id];

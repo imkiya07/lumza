@@ -108,7 +108,16 @@ A redeem writes the redemption row and the grant (comp columns /
 `plans` (plan definitions), `site` (brand/settings), `providers`
 (provider credentials — server-side only; API responses expose only
 per-field `{set, last4}` for secrets), `provider_tests` (last
-connection-test outcome per provider: `{ ok, at, message }`).
+connection-test outcome per provider: `{ ok, at, message }`),
+`arbitrage` (Arbitrage Finder thresholds: eBay fee % + per-order fee,
+shipping estimate, opportunity bar, fetch-cache minutes — validated by
+`lib/arbitrage.js` `cleanSettings`).
+
+The `providers` value also holds a fourth, admin-only provider,
+`readerproxy` (the Arbitrage Finder's reader-proxy API key). It follows
+the same storage/masking pattern as the other credentials but is
+filtered out of every customer-facing provider list — it is an internal
+fetch helper, not a data source customers connect.
 
 ## Usage metering
 
@@ -204,6 +213,48 @@ at 50). The Buy Box price is only ever the response's BuyBoxPrices
 entry — never inferred from the competitive or lowest price.
 Index: `idx_offer_snaps_asin_time (asin, marketplace_id, captured_at, id)`.
 
+## Arbitrage Finder — `lib/arbitrage.js`
+
+Amazon/Walmart buy price vs eBay SOLD price gap. Amazon prices come
+from the product index / SP-API Pricing; eBay sold stats and Walmart
+prices come from public-page fetches (direct, then the reader proxy)
+and are NEVER invented — a blocked source stores no numbers, only the
+status row below. Every stored figure is a real fetch result or a
+clearly labelled manual entry.
+
+### `arbitrage_watch` — watched ASINs with snapshot vs last gap values
+`id` INTEGER PK · `owner_id` INTEGER NOT NULL REFERENCES `users(id)` ·
+`asin` TEXT NOT NULL · `query` · `title` · `image_url` ·
+`amazon_snapshot_cents` · `walmart_snapshot_cents` ·
+`ebay_median_snapshot_cents` · `ebay_avg_snapshot_cents` ·
+`ebay_count_snapshot` · `profit_snapshot_cents` · `margin_snapshot` ·
+`over_bar_snapshot` — frozen at save time; the `*_last` mirrors
+(`amazon_last_cents` … `profit_last_cents`, `margin_last`,
+`over_bar_last`, `ebay_status_last`) are updated by an explicit
+re-check, which also sets `newly_over_bar` when the row crosses the
+opportunity bar (previous check under, new check over).
+`last_checked_at` · `created_at`.
+UNIQUE `(owner_id, asin)`; index `idx_arb_watch_user (owner_id)`.
+
+### `arbitrage_manual` — per-customer manual price fallbacks
+`owner_id` + `asin` (composite PK) · `walmart_cents` ·
+`ebay_median_cents` · `ebay_count` · `updated_at`. Entered by the
+customer for a product whose live fetch is blocked; always labelled
+"manual" in the UI and used only when the live source has no data
+(Walmart) or is not `ok` (eBay).
+
+### `arbitrage_cache` — eBay/Walmart fetch cache
+`cache_key` TEXT PK (`ebay:<query>` / `walmart:<query>`, lower-cased) ·
+`payload` TEXT (JSON result) · `fetched_at`. Only successful fetches
+are cached, for the admin-set window (default 60 minutes); blocked or
+empty results are never cached, so a later search retries the source.
+
+### `arbitrage_source_status` — last fetch outcome per source
+`source` TEXT PK (`ebay_sold` | `walmart`) · `status` (`ok` |
+`blocked` | `empty`) · `route` (`direct` | `reader`) · `message` ·
+`checked_at`. Shown in Admin → Arbitrage so the owner can see when a
+source is being blocked and a reader-proxy key would help.
+
 ## Foreign keys & integrity
 
 Foreign keys are declared where the model implies them
@@ -211,7 +262,8 @@ Foreign keys are declared where the model implies them
 `watchlist.owner_id` → `users.id`) and uniqueness is enforced by the
 UNIQUE constraints listed above. SQLite foreign-key *enforcement* is
 not switched on; cascading is explicit in code instead — deleting a
-customer deletes their watchlist, tracked ASINs, search calls, code
+customer deletes their watchlist, arbitrage watch rows, arbitrage
+manual prices, tracked ASINs, search calls, code
 redemptions and sessions first (`DELETE /api/admin/customers/:id`). Snapshot tables
 (`asin_snapshots`, `offer_snapshots`) deliberately have **no** user
 FK: they are marketplace facts that outlive any one customer's

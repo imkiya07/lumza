@@ -62,6 +62,60 @@ let lastTokenBody = null;
 let lastPutCampaigns = null;
 let reportPolls = {};
 
+/* --------------------- Arbitrage Finder stub state ----------------------- */
+/* The child server is pointed at this stub for eBay/Walmart/reader-proxy
+ * fetches (EBAY_BASE / WALMART_BASE / READER_PROXY_BASE). Phases let the
+ * tests drive the honest states: direct success, a price drop, a full
+ * bot-wall block, and the reader-proxy rescue route. */
+let arbEbayPhase = 'high'; // high | low | blocked | reader
+let arbWmPhase = 'ok';     // ok | blocked
+let arbReaderBlocked = false;
+const arbHits = { ebayDirect: 0, wmDirect: 0, reader: 0 };
+const soldDaysAgo = (n) => {
+  const d = new Date(Date.now() - n * 864e5);
+  return `Sold ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
+};
+function ebayItemHtml(id, title, price, daysAgo) {
+  /* Each block is padded past 700 chars so the parser's per-listing
+   * window never bleeds into the neighbouring listing (real eBay
+   * result blocks are several KB each). */
+  const filler = 's-item__details-section--primary '.repeat(30);
+  return `<div class="s-item"><div class="s-item__wrapper clearfix"><div class="s-item__image-section"><a href="https://www.ebay.com/itm/${id}" class="s-item__link"><img src="https://i.ebayimg.com/images/g/x/s-l500.jpg" alt=""></a></div>`
+    + `<div class="s-item__info clearfix"><span class="s-item__title" role="text">${title}</span><div class="s-item__subtitle">Brand New</div>`
+    + `<div class="s-item__details"><span class="s-item__price">$${price}</span><span class="s-item__shipping">Free shipping</span>`
+    + `<span class="s-item__endedDate"><span class="POSITIVE">${soldDaysAgo(daysAgo)}</span></span></div>`
+    + `<div class="${filler}"></div></div></div></div>`;
+}
+const EBAY_TITLES = [
+  'Silicone Kitchen Utensils Set 12 Piece Cooking Tools Nonstick',
+  'Silicone Kitchen Utensils Set with Holder Heat Resistant',
+  'Silicone Kitchen Utensils Set 15 Piece BPA Free',
+];
+function ebaySoldPage(prices) {
+  return `<html><head><title>Silicone Kitchen Utensils Set for sale | eBay</title></head><body><div class="srp-results">`
+    + prices.map((p, i) => ebayItemHtml(`15550000000${i + 1}`, EBAY_TITLES[i], p, 5 + i * 7)).join('')
+    + `</div></body></html>`;
+}
+const EBAY_HIGH_HTML = ebaySoldPage(['59.99', '65.00', '55.00']);
+const EBAY_LOW_HTML = ebaySoldPage(['35.00', '36.00', '34.00']);
+const EBAY_ERROR_HTML = '<html><head><title>Error Page | eBay</title></head><body><p>Error Page. Please try again later.</p></body></html>';
+const READER_PAD = 'Shipping: free 2-4 day shipping on many items. Returns: 30 days returns, buyer pays for return shipping. Payments: PayPal, Visa, Mastercard, Amex accepted. Money Back Guarantee: get the item you ordered or your money back. Seller feedback: positive ratings across thousands of sales this year. '.repeat(2);
+function ebaySoldMarkdown(titles, prices) {
+  return titles.map((t, i) => `[${t}](https://www.ebay.com/itm/15550000000${i + 1})\n\n$${prices[i]}\n\n${soldDaysAgo(5 + i * 7)}\n\n${READER_PAD}\n`).join('\n');
+}
+const EBAY_LED_TITLES = [
+  'Generic LED Strip Lights 16.4ft RGB Color Changing with Remote',
+  'Generic LED Strip Lights 32.8ft Bluetooth App Control',
+  'Generic LED Strip Lights USB Powered 9.8ft',
+];
+const WALMART_HTML = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+  props: { pageProps: { initialData: { searchResult: { itemStacks: [{ items: [
+    { name: 'Silicone Kitchen Utensils Set, 12-Piece Cooking Tools', usItemId: '987654321', priceInfo: { currentPrice: { price: 34.99, priceDisplay: '$34.99' } } },
+    { name: 'Kitchen Spatula Silicone Single', usItemId: '987654322', priceInfo: { currentPrice: { price: 6.5 } } },
+  ] }] } } } },
+})}</script></body></html>`;
+const WALMART_BLOCKED_HTML = '<html><body><h1>Robot or human?</h1><p>Activate and hold the button to confirm that you are human. Thank you!</p></body></html>';
+
 /* ------------------------------- fixtures -------------------------------- */
 const CATALOG_ITEM_1 = {
   asin: 'B08TESTAS1',
@@ -264,6 +318,41 @@ const stub = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
       return res.end(gz);
     }
+    // Arbitrage Finder sources: eBay sold + Walmart direct routes.
+    if (p === '/sch/i.html') {
+      arbHits.ebayDirect++;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      if (arbEbayPhase === 'low') return res.end(EBAY_LOW_HTML);
+      if (arbEbayPhase === 'blocked' || arbEbayPhase === 'reader') return res.end(EBAY_ERROR_HTML);
+      return res.end(EBAY_HIGH_HTML);
+    }
+    if (p === '/search') {
+      arbHits.wmDirect++;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(arbWmPhase === 'blocked' ? WALMART_BLOCKED_HTML : WALMART_HTML);
+    }
+    // Reader proxy route: the target URL is appended to the proxy base,
+    // so the pathname starts with the target's scheme.
+    if (p.startsWith('/http://') || p.startsWith('/https://')) {
+      arbHits.reader++;
+      if (p.includes('example.com')) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end('Example Domain — this domain is for use in illustrative examples in documents.');
+      }
+      if (arbReaderBlocked) return json(res, 401, { error: 'unauthorized' });
+      if (p.includes('/sch/i.html')) {
+        const nkw = u.searchParams.get('_nkw') || '';
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(/led/i.test(nkw)
+          ? ebaySoldMarkdown(EBAY_LED_TITLES, ['24.99', '27.50', '22.00'])
+          : ebaySoldMarkdown(EBAY_TITLES, ['59.99', '65.00', '55.00']));
+      }
+      if (p.includes('/search')) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(`[Silicone Kitchen Utensils Set 12 Piece Heat Resistant Cooking Tools](https://www.walmart.com/ip/Silicone-Kitchen-Utensils-Set/987654321)\n\n$34.99\n\n${READER_PAD}\n`);
+      }
+      return json(res, 404, { message: 'reader: no route' });
+    }
     // Bright Data
     if (p === '/datasets/v3/trigger' && req.method === 'POST') {
       if (req.headers.authorization !== `Bearer ${BD_CREDS.apiToken}`) return json(res, 401, { message: 'bad token' });
@@ -324,6 +413,9 @@ async function main() {
       AMZ_SPAPI_BASE: stubBase,
       AMZ_ADS_BASE: stubBase,
       BRIGHTDATA_API_BASE: stubBase,
+      EBAY_BASE: stubBase,
+      WALMART_BASE: stubBase,
+      READER_PROXY_BASE: stubBase,
       ADS_REPORT_POLL_MS: '0',
       BD_POLL_MS: '0',
       EXPOSE_RESET_TOKEN: '1',
@@ -912,6 +1004,134 @@ async function main() {
     check('sanitization: non-numeric rank dropped (never NaN), fractional rank rounded', dirty.ranks.length === 1 && dirty.bestRank === 13 && !JSON.stringify(dirty).includes('NaN'), dirty.ranks);
     check('dimensions parsed: cm → inches, grams → weightGrams', dirty.packageDims.lengthIn === 11.81 && dirty.weightGrams === 500, dirty.packageDims);
     check('cleanStr caps length and returns null for blanks', spapiLib.cleanStr('x'.repeat(600), 300).length === 300 && spapiLib.cleanStr('   ') === null);
+
+    // ---- Arbitrage Finder (lib/arbitrage.js): pure math + parsers ----
+    const arbLib = require('../lib/arbitrage');
+    const gap1 = arbLib.computeGap({ ebayMedianCents: 5999, sourceCents: 2999, settings: arbLib.DEFAULT_SETTINGS });
+    check('arbitrage math: median 5999, source 2999 → fees 856, profit 1544, margin 25.7, over bar',
+      gap1.feeCents === 856 && gap1.profitCents === 1544 && gap1.marginPct === 25.7 && gap1.overBar === true, gap1);
+    const gapNull = arbLib.computeGap({ ebayMedianCents: null, sourceCents: 2999, settings: arbLib.DEFAULT_SETTINGS });
+    check('arbitrage math: missing eBay median → null profit (never invented)',
+      gapNull.profitCents === null && gapNull.marginPct === null && gapNull.overBar === false, gapNull);
+    const parsedSold = arbLib.parseEbayListings(EBAY_HIGH_HTML);
+    check('eBay HTML parser: 3 sold listings with exact prices 5999/6500/5500',
+      parsedSold.length === 3 && parsedSold.map((l) => l.priceCents).join(',') === '5999,6500,5500', parsedSold);
+    const soldStats = arbLib.ebayStats(parsedSold);
+    check('eBay sold stats: median 5999, avg 6000, count 3',
+      soldStats.medianCents === 5999 && soldStats.avgCents === 6000 && soldStats.count === 3, soldStats);
+    check('eBay error page is recognised and parses to zero listings',
+      arbLib.isEbayErrorPage(EBAY_ERROR_HTML) === true && arbLib.parseEbayListings(EBAY_ERROR_HTML).length === 0);
+    const wmParsed = arbLib.parseWalmartItems(WALMART_HTML);
+    check('Walmart NEXT_DATA parser: 2 items, first at 3499',
+      wmParsed.length === 2 && wmParsed[0].priceCents === 3499, wmParsed);
+    check('Walmart best match picks the utensils set at 3499',
+      arbLib.bestWalmartMatch(wmParsed, 'Silicone Kitchen Utensils Set').priceCents === 3499);
+    check('Walmart robot page is recognised as a block', arbLib.isWalmartBlocked(WALMART_BLOCKED_HTML) === true);
+
+    // ---- Arbitrage Finder over HTTP: index-priced ASIN, direct fetches ----
+    const arbSearch = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B08TESTAS1' });
+    const arbRow = arbSearch.json && arbSearch.json.results && arbSearch.json.results[0];
+    check('arbitrage search: Amazon side from the Lumza index (2999, source index)',
+      arbSearch.status === 200 && !!arbRow && arbRow.amazon.priceCents === 2999 && arbRow.amazon.source === 'index', arbSearch.json);
+    check('arbitrage: eBay sold via direct fetch — median 5999, avg 6000, 3 sold',
+      !!arbRow && arbRow.ebay.status === 'direct' && arbRow.ebay.medianCents === 5999 && arbRow.ebay.avgCents === 6000 && arbRow.ebay.count === 3, arbRow && arbRow.ebay);
+    check('arbitrage: Walmart live 3499, best source is Amazon',
+      !!arbRow && arbRow.walmart.priceCents === 3499 && arbRow.walmart.source === 'live' && arbRow.bestSource === 'amazon' && arbRow.bestSourceCents === 2999, arbRow && arbRow.walmart);
+    check('arbitrage math over HTTP: fees 856, profit 1544, margin 25.7, OPPORTUNITY',
+      !!arbRow && arbRow.feeCents === 856 && arbRow.profitCents === 1544 && arbRow.marginPct === 25.7 && arbRow.overBar === true, arbRow);
+    const ebayHitsBefore = arbHits.ebayDirect;
+    const arbSearch2 = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B08TESTAS1' });
+    check('arbitrage: second identical search served from cache (no new eBay fetch)',
+      arbHits.ebayDirect === ebayHitsBefore && arbSearch2.json.results[0].ebay.fromCache === true,
+      { hits: arbHits.ebayDirect, before: ebayHitsBefore });
+
+    // ---- Arbitrage watchlist: save → recheck low → recheck high ----
+    const arbSave = await call('customer', 'POST', '/api/arbitrage/watchlist', {
+      asin: 'B08TESTAS1', query: 'B08TESTAS1', title: arbRow.title, imageUrl: arbRow.imageUrl,
+      amazonCents: 2999, walmartCents: 3499, ebayMedianCents: 5999, ebayAvgCents: 6000, ebayCount: 3, ebayStatus: 'direct',
+    });
+    check('arbitrage watchlist: save recomputes profit server-side (1544, over bar)',
+      arbSave.status === 201 && arbSave.json.item.profitLastCents === 1544 && arbSave.json.item.overBarLast === true, arbSave.json);
+    const arbWatchId = arbSave.json.item.id;
+    const arbWl = await call('customer', 'GET', '/api/arbitrage/watchlist');
+    check('arbitrage watchlist: one item listed with snapshot = last',
+      arbWl.json.items.length === 1 && arbWl.json.items[0].ebayMedianSnapshotCents === 5999, arbWl.json);
+    arbEbayPhase = 'low';
+    const arbRe1 = await call('customer', 'POST', `/api/arbitrage/watchlist/${arbWatchId}/recheck`);
+    check('arbitrage recheck (eBay median drops to 3500): profit −615, off the bar, no NEW flag',
+      arbRe1.json.item.profitLastCents === -615 && arbRe1.json.item.overBarLast === false && arbRe1.json.item.newlyOverBar === false && arbRe1.json.item.ebayChangeCents === -2499, arbRe1.json.item);
+    arbEbayPhase = 'high';
+    const arbRe2 = await call('customer', 'POST', `/api/arbitrage/watchlist/${arbWatchId}/recheck`);
+    check('arbitrage recheck (gap returns): NEWLY OVER THE BAR flag fires',
+      arbRe2.json.item.profitLastCents === 1544 && arbRe2.json.item.overBarLast === true && arbRe2.json.item.newlyOverBar === true, arbRe2.json.item);
+
+    // ---- Blocked sources: honest states, then the manual fallback ----
+    arbEbayPhase = 'blocked'; arbWmPhase = 'blocked'; arbReaderBlocked = true;
+    const arbBlocked = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B09TESTAS2' });
+    const arbBlockedRow = arbBlocked.json && arbBlocked.json.results && arbBlocked.json.results[0];
+    check('arbitrage: eBay fully blocked → status blocked, NO sold numbers, NO profit',
+      !!arbBlockedRow && arbBlockedRow.ebay.status === 'blocked' && arbBlockedRow.ebay.medianCents === null && arbBlockedRow.profitCents === null, arbBlockedRow);
+    check('arbitrage: Walmart blocked → no price shown',
+      !!arbBlockedRow && arbBlockedRow.walmart.priceCents === null && arbBlockedRow.walmart.status === 'blocked', arbBlockedRow && arbBlockedRow.walmart);
+    const arbManual = await call('customer', 'POST', '/api/arbitrage/manual', { asin: 'B09TESTAS2', walmartPrice: 9.99, ebayMedianPrice: 25.00, ebayCount: 7 });
+    check('arbitrage manual prices saved (Walmart 999, eBay median 2500)',
+      !!arbManual.json.manual && arbManual.json.manual.walmartCents === 999 && arbManual.json.manual.ebayMedianCents === 2500, arbManual.json);
+    const arbManualSearch = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B09TESTAS2' });
+    const arbManualRow = arbManualSearch.json.results[0];
+    check('arbitrage: manual median used + labelled; profit 521, margin 20.8, over bar',
+      arbManualRow.ebay.status === 'manual' && arbManualRow.ebay.medianCents === 2500 && arbManualRow.walmart.source === 'manual'
+      && arbManualRow.profitCents === 521 && arbManualRow.marginPct === 20.8 && arbManualRow.overBar === true, arbManualRow);
+
+    // ---- Reader-proxy rescue route (direct blocked, proxy answers) ----
+    arbEbayPhase = 'reader'; arbReaderBlocked = false; arbWmPhase = 'ok';
+    const arbReader = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B09TESTAS2' });
+    const arbReaderRow = arbReader.json.results[0];
+    check('arbitrage: direct blocked → reader proxy returns sold stats (median 2499, 3 sold)',
+      arbReaderRow.ebay.status === 'reader' && arbReaderRow.ebay.medianCents === 2499 && arbReaderRow.ebay.count === 3, arbReaderRow.ebay);
+    check('arbitrage: reader-route profit uses the manual Walmart 999 → 520, over bar',
+      arbReaderRow.profitCents === 520 && arbReaderRow.overBar === true, arbReaderRow);
+    arbEbayPhase = 'high';
+
+    // ---- Reader-proxy provider (admin-only) ----
+    const admProviders = await call('admin', 'GET', '/api/admin/providers');
+    const rpDef = admProviders.json.providers.find((p) => p.id === 'readerproxy');
+    check('admin providers: reader proxy listed, key field masked + unset',
+      !!rpDef && rpDef.fields[0].key === 'apiKey' && rpDef.fields[0].set === false, rpDef);
+    const RP_KEY = 'JINA-TEST-' + 'KEY-1234'; // split so no credential-shaped literal sits in this file
+    await call('admin', 'PUT', '/api/admin/providers', { providers: { readerproxy: { apiKey: RP_KEY } } });
+    const admProviders2 = await call('admin', 'GET', '/api/admin/providers');
+    const rpDef2 = admProviders2.json.providers.find((p) => p.id === 'readerproxy');
+    check('reader proxy key saved masked (set + last4 only; value never returned)',
+      rpDef2.fields[0].set === true && rpDef2.fields[0].last4 === '1234' && !JSON.stringify(admProviders2.json).includes(RP_KEY), rpDef2.fields[0]);
+    const siteAfter = await call(null, 'GET', '/api/site');
+    check('reader proxy never appears in the customer-facing provider list',
+      siteAfter.json.providers.length === 3 && !siteAfter.json.providers.some((p) => p.id === 'readerproxy'),
+      siteAfter.json.providers.map((p) => p.id));
+    const rpTest = await call('admin', 'POST', '/api/admin/providers/readerproxy/test');
+    check('reader proxy connection test passes against the stub', rpTest.status === 200 && rpTest.json.ok === true, rpTest.json);
+
+    // ---- Admin arbitrage settings + stats + database ----
+    const arbSettings0 = await call('admin', 'GET', '/api/admin/arbitrage-settings');
+    check('admin arbitrage settings: defaults 13.6% + 40¢, $6 shipping, $5 / 20% bar',
+      arbSettings0.json.settings.feePct === 13.6 && arbSettings0.json.settings.feeFixedCents === 40
+      && arbSettings0.json.settings.shippingCents === 600 && arbSettings0.json.settings.minProfitCents === 500
+      && arbSettings0.json.settings.minMarginPct === 20, arbSettings0.json.settings);
+    check('admin arbitrage usage: 1 watch item + 1 manual price entry',
+      arbSettings0.json.usage.watchItems === 1 && arbSettings0.json.usage.manualPrices === 1, arbSettings0.json.usage);
+    check('admin arbitrage: eBay source status recorded as ok',
+      arbSettings0.json.sourceStatus.some((x) => x.source === 'ebay_sold' && x.status === 'ok'), arbSettings0.json.sourceStatus);
+    const arbSettings1 = await call('admin', 'PUT', '/api/admin/arbitrage-settings', { settings: { shippingCents: 0, feePct: 99 } });
+    check('admin arbitrage settings: PUT validates (fee % clamped to 50) and persists',
+      arbSettings1.json.settings.shippingCents === 0 && arbSettings1.json.settings.feePct === 50, arbSettings1.json.settings);
+    await call('admin', 'PUT', '/api/admin/arbitrage-settings', { settings: { shippingCents: 600, feePct: 13.6 } });
+    const admStats = await call('admin', 'GET', '/api/admin/stats');
+    check('admin stats include arbitrage usage counts',
+      admStats.json.arbitrageWatchItems === 1 && admStats.json.arbitrageManualPrices === 1, admStats.json);
+    const admDb = await call('admin', 'GET', '/api/admin/database');
+    check('admin database lists the arbitrage tables with real counts',
+      admDb.json.tables.arbitrage_watch === 1 && admDb.json.tables.arbitrage_manual === 1, admDb.json.tables);
+    const arbDel = await call('customer', 'DELETE', `/api/arbitrage/watchlist/${arbWatchId}`);
+    check('arbitrage watchlist: delete works', arbDel.json.ok === true, arbDel.json);
 
     // ---- history store/load against a throwaway DB ----
     const Database = require('libsql');

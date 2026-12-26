@@ -113,6 +113,10 @@ table.tbl td.num,table.tbl th.num{text-align:right}
 .kpi span{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
 .waste{border-color:#5c2a1e;background:#2a1712}
 .win{border-color:#1e5c3a;background:#12271c}
+/* Arbitrage Finder: rows at/over the opportunity bar get the same
+ * green tint as winning cards. */
+tr.opp td{background:#12271c}
+html[data-theme="light"] tr.opp td{background:#E6F4EA}
 select,input[type=number]{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:9px 10px;font-size:14px}
 .formrow{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:12px 0}
 .formrow label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}

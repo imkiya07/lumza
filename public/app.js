@@ -135,6 +135,7 @@ const SIDEBAR_GROUPS = [
   ]],
   ['SOURCING', [
     ['#/app/calculator', 'Profit Calculator', '🧮'],
+    ['#/app/arbitrage', 'Arbitrage Finder', '⚖️'],
     ['#/app/watchlist', 'Watchlist', '⭐'],
     ['#/app/tracked', 'Tracked', '📈'],
   ]],
@@ -1231,6 +1232,182 @@ async function ppcPage() {
   });
 }
 
+/* ---------------------------- Arbitrage Finder ---------------------------- */
+/* Amazon/Walmart buy price vs eBay SOLD price. Amazon prices come from
+ * Lumza's own index / live SP-API; eBay medians come from real sold
+ * listings; when a source cannot be fetched the cell says so plainly
+ * and the customer's own manual price (labelled) is the fallback.
+ * Profit is an estimate computed from those real figures. */
+function arbSourceBadge(source) {
+  if (source === 'manual') return ' <span class="badge est">manual</span>';
+  if (source === 'live') return ' <span class="badge new">live</span>';
+  if (source === 'index') return ' <span class="badge est">Lumza index</span>';
+  return '';
+}
+async function arbitragePage() {
+  view.innerHTML = `<div class="wrap"><h1>Arbitrage Finder</h1>
+    <p class="muted">Find price gaps: what a product costs on Amazon or Walmart vs what it actually <b>sells for</b> on eBay (sold listings, last 90 days). Amazon prices come from Lumza's own product index and live SP-API pricing. Profit below is an estimate from real figures — eBay fees and a shipping estimate are deducted.</p>
+    ${providerConfigured('spapi') ? '' : unavailableBox()}
+    <form id="arbSf" class="card"><div class="filters">
+      <div class="f grow"><label>Keyword or ASIN</label><input name="query" required placeholder="e.g. silicone kitchen utensils set — or B08N5WRWNW"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn" type="submit">Compare prices</button></div>
+    </div><p class="small muted" id="arbMath"></p></form>
+    <div id="arbRes" style="margin-top:18px"></div>
+    <h2 style="margin-top:34px">Arbitrage watchlist</h2>
+    <div id="arbWl"><p class="muted">Loading…</p></div></div>`;
+
+  let lastResults = [];
+  let lastQuery = '';
+
+  function ebayCell(r) {
+    const e = r.ebay;
+    if (e.medianCents == null) {
+      return e.status === 'manual'
+        ? '—'
+        : '<span class="muted">eBay sold data is temporarily unavailable for this search.</span>';
+    }
+    const src = e.status === 'manual' ? ' <span class="badge est">manual</span>'
+      : ` <span class="badge ebay">sold${e.fromCache ? ' · cached' : ''}</span>`;
+    return `<b>${money(e.medianCents)}</b> median${src}<br><span class="small muted">avg ${money(e.avgCents)} · ${num(e.count || 0)} sold (90 days)</span>`
+      + (e.listings && e.listings.length ? `<br><button class="btn small ghost" data-sales="${r.asin}">View sales</button>` : '');
+  }
+  function walmartCell(r) {
+    const w = r.walmart;
+    if (w.priceCents == null) {
+      return w.fetchStatus === 'blocked'
+        ? '<span class="muted">—</span><br><span class="small muted">Walmart price unavailable right now — set it manually below.</span>'
+        : '<span class="muted">No Walmart match found.</span>';
+    }
+    const link = w.url ? ` <a href="${esc(w.url)}" target="_blank" rel="noopener">view</a>` : '';
+    return `<b>${money(w.priceCents)}</b>${arbSourceBadge(w.source)}${w.source === 'live' ? link : ''}`
+      + (w.title ? `<br><span class="small muted">${esc(w.title)}</span>` : '');
+  }
+  function renderResults(resp) {
+    const box = $('#arbRes');
+    const s = resp.settings || {};
+    $('#arbMath').textContent = `Math: eBay fees ${s.feePct}% + ${money(s.feeFixedCents)} per order · shipping estimate ${money(s.shippingCents)} · opportunity = at least ${money(s.minProfitCents)} profit and ${s.minMarginPct}% margin.`;
+    lastResults = resp.results || [];
+    if (!lastResults.length) {
+      box.innerHTML = '<p>No products found for that search in Lumza\'s index or live on Amazon.</p>';
+      return;
+    }
+    const rows = lastResults.map((r, i) => {
+      const profit = r.profitCents == null ? '<span class="muted">—</span>'
+        : `<span class="${r.profitCents >= 0 ? 'growth-up' : 'growth-down'}">${money(r.profitCents)}</span>`;
+      const listings = (r.ebay.listings || []).map((l) => `<div class="small" style="padding:3px 0;border-bottom:1px solid var(--line)"><a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title || 'eBay listing')}</a> — <b>${money(l.priceCents)}</b>${l.soldDate ? ` · sold ${esc(l.soldDate)}` : ''}</div>`).join('');
+      return `<tr class="${r.overBar ? 'opp' : ''}">
+        <td>${r.imageUrl ? `<img class="thumb" src="${esc(r.imageUrl)}" alt=""> ` : ''}<a href="#/app/asin/${encodeURIComponent(r.asin)}" style="color:var(--text)"><b>${esc(r.title || r.asin)}</b></a><br><span class="small muted">ASIN ${esc(r.asin)}</span>${r.overBar ? ' <span class="badge up">OPPORTUNITY</span>' : ''}</td>
+        <td class="num"><b>${money(r.amazon.priceCents)}</b>${arbSourceBadge(r.amazon.source)}</td>
+        <td>${walmartCell(r)}</td>
+        <td>${ebayCell(r)}</td>
+        <td class="num">${r.bestSource ? `${r.bestSource === 'amazon' ? 'Amazon' : 'Walmart'}<br><b>${money(r.bestSourceCents)}</b>` : '—'}</td>
+        <td class="num">${profit}${r.feeCents != null ? `<br><span class="small muted">fees ${money(r.feeCents)}</span>` : ''}</td>
+        <td class="num">${r.marginPct == null ? '—' : r.marginPct + '%'}</td>
+        <td><button class="btn small" data-awatch="${i}">Watch</button> <button class="btn small ghost" data-amanual="${i}">Set prices</button></td>
+      </tr>
+      <tr class="arbx" id="arbx-${i}" hidden><td colspan="8">
+        ${listings ? `<div style="margin-bottom:12px"><b class="small">Recent eBay sales</b>${listings}</div>` : ''}
+        <form class="arbm" data-arbm="${i}"><div class="filters">
+          <div class="f"><label>Walmart price ($)</label><input name="walmartPrice" type="number" min="0" step="0.01" placeholder="e.g. 24.97"></div>
+          <div class="f"><label>eBay median sold ($)</label><input name="ebayMedianPrice" type="number" min="0" step="0.01" placeholder="e.g. 45.00"></div>
+          <div class="f"><label>eBay sold count</label><input name="ebayCount" type="number" min="0" step="1" placeholder="optional"></div>
+          <div class="f"><label>&nbsp;</label><button class="btn small" type="submit">Save my prices</button></div>
+        </div><p class="small muted">Your own prices for ASIN ${esc(r.asin)} — used (and labelled “manual”) whenever a live fetch cannot be read. Leave a field empty to clear it.</p></form>
+      </td></tr>`;
+    }).join('');
+    box.innerHTML = `<p class="small muted">${lastResults.length} product(s) compared for “${esc(resp.query)}”. ${callsLine(resp.calls)}</p>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr>
+      <th>Product</th><th class="num">Amazon</th><th>Walmart</th><th>eBay sold</th><th class="num">Best buy</th><th class="num">Est. profit</th><th class="num">Margin</th><th></th>
+      </tr></thead><tbody>${rows}</tbody></table></div>`;
+    box.querySelectorAll('[data-sales]').forEach((btn) => btn.addEventListener('click', () => {
+      const r = lastResults.find((x) => x.asin === btn.getAttribute('data-sales'));
+      const i = lastResults.indexOf(r);
+      const row = $(`#arbx-${i}`);
+      if (row) row.hidden = !row.hidden;
+    }));
+    box.querySelectorAll('[data-amanual]').forEach((btn) => btn.addEventListener('click', () => {
+      const row = $(`#arbx-${Number(btn.getAttribute('data-amanual'))}`);
+      if (row) row.hidden = !row.hidden;
+    }));
+    box.querySelectorAll('[data-awatch]').forEach((btn) => btn.addEventListener('click', async () => {
+      const r = lastResults[Number(btn.getAttribute('data-awatch'))];
+      btn.disabled = true;
+      try {
+        await api('/api/arbitrage/watchlist', { method: 'POST', body: JSON.stringify({
+          asin: r.asin, query: lastQuery, title: r.title, imageUrl: r.imageUrl,
+          amazonCents: r.amazon.priceCents, walmartCents: r.walmart.priceCents,
+          ebayMedianCents: r.ebay.medianCents, ebayAvgCents: r.ebay.avgCents,
+          ebayCount: r.ebay.count, ebayStatus: r.ebay.status,
+        }) });
+        btn.textContent = 'Watching ✓';
+        loadArbWatchlist();
+      } catch (e) { alert(e.message); btn.disabled = false; }
+    }));
+    box.querySelectorAll('form.arbm').forEach((f) => f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = lastResults[Number(f.getAttribute('data-arbm'))];
+      const fd = new FormData(f);
+      try {
+        await api('/api/arbitrage/manual', { method: 'POST', body: JSON.stringify({
+          asin: r.asin,
+          walmartPrice: fd.get('walmartPrice') === '' ? null : Number(fd.get('walmartPrice')),
+          ebayMedianPrice: fd.get('ebayMedianPrice') === '' ? null : Number(fd.get('ebayMedianPrice')),
+          ebayCount: fd.get('ebayCount') === '' ? null : Number(fd.get('ebayCount')),
+        }) });
+        if (lastQuery) runArbSearch(lastQuery);
+      } catch (err) { alert(err.message); }
+    }));
+  }
+  async function runArbSearch(q) {
+    const box = $('#arbRes');
+    box.innerHTML = '<p class="muted">Comparing Amazon, Walmart and eBay sold prices…</p>';
+    try {
+      const resp = await api('/api/arbitrage/search', { method: 'POST', body: JSON.stringify({ query: q }) });
+      lastQuery = q;
+      renderResults(resp);
+    } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  }
+  $('#arbSf').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = e.target.query.value.trim();
+    if (q) runArbSearch(q);
+  });
+
+  async function loadArbWatchlist() {
+    const box = $('#arbWl');
+    if (!box) return;
+    try {
+      const r = await api('/api/arbitrage/watchlist');
+      box.innerHTML = `<p class="small muted">${r.items.length} / ${r.limit} ASINs</p>` + (r.items.length ? `<div class="grid">${r.items.map((w) => `<div class="card">
+        ${w.imageUrl ? `<img class="pimg" src="${esc(w.imageUrl)}" alt="">` : ''}
+        <h3><a href="#/app/asin/${encodeURIComponent(w.asin)}" style="color:var(--text)">${esc(w.title || w.asin)}</a></h3>
+        <p class="small">ASIN ${esc(w.asin)}</p>
+        ${w.newlyOverBar ? '<p><span class="badge new">NEWLY OVER THE BAR</span></p>' : ''}${w.overBarLast ? '<p><span class="badge up">OPPORTUNITY</span></p>' : ''}
+        <div class="stats">
+          <span>Amazon: <b>${money(w.amazonSnapshotCents)}</b> → <b>${money(w.amazonLastCents)}</b></span>
+          <span>Walmart: <b>${money(w.walmartSnapshotCents)}</b> → <b>${money(w.walmartLastCents)}</b></span>
+          <span>eBay median: <b>${money(w.ebayMedianSnapshotCents)}</b> → <b>${money(w.ebayMedianLastCents)}</b>${w.ebayStatusLast === 'blocked' ? ' <span class="badge est">eBay unavailable at last check</span>' : ''}</span>
+          <span>Sold: <b>${w.ebayCountLast != null ? num(w.ebayCountLast) : '—'}</b></span>
+        </div>
+        <p class="price">${money(w.profitLastCents)} ${changeBadge(w.profitChangeCents)}</p>
+        <p class="small muted">Margin now: <b>${w.marginLast == null ? '—' : w.marginLast + '%'}</b> (saved at ${w.marginSnapshot == null ? '—' : w.marginSnapshot + '%'}) · Last checked: ${esc(w.lastCheckedAt || '—')}</p>
+        <p style="margin-top:10px"><button class="btn small" data-arecheck="${w.id}">Re-check</button>
+        <button class="btn small ghost" data-adel="${w.id}">Remove</button></p></div>`).join('')}</div>`
+        : '<p>Nothing watched yet — compare a product above and tap “Watch”.</p>');
+      box.querySelectorAll('[data-arecheck]').forEach((btn) => btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try { await api(`/api/arbitrage/watchlist/${btn.getAttribute('data-arecheck')}/recheck`, { method: 'POST', body: '{}' }); loadArbWatchlist(); }
+        catch (e) { alert(e.message); btn.disabled = false; }
+      }));
+      box.querySelectorAll('[data-adel]').forEach((btn) => btn.addEventListener('click', async () => {
+        try { await api(`/api/arbitrage/watchlist/${btn.getAttribute('data-adel')}`, { method: 'DELETE' }); loadArbWatchlist(); }
+        catch (e) { alert(e.message); }
+      }));
+    } catch (e) { box.innerHTML = errBox(e); }
+  }
+  loadArbWatchlist();
+}
+
 /* ------------------------------- watchlist -------------------------------- */
 function changeBadge(changeCents) {
   if (changeCents == null) return '';
@@ -1434,7 +1611,7 @@ async function adminGate() {
 }
 function adminTabs(active) {
   const t = (h, label) => `<a href="#/admin/${h}" class="${active === h ? 'on' : ''}">${label}</a>`;
-  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('discounts', 'Discounts')}${t('site', 'Site')}${t('providers', 'Providers')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
+  return `<div class="tabs">${t('stats', 'Stats')}${t('customers', 'Customers')}${t('plans', 'Plans')}${t('discounts', 'Discounts')}${t('site', 'Site')}${t('providers', 'Providers')}${t('arbitrage', 'Arbitrage')}${t('database', 'Database')}${t('settings', 'Settings')}</div>
   <p class="small muted">Admin: ${esc(adminMe || '')} · <a href="#" id="adminOut">Log out</a></p>`;
 }
 function wireAdminOut() {
@@ -1451,6 +1628,7 @@ async function adminStatsPage() {
       <div class="kpi"><span>Paid</span><b>${num(s.paidUsers)}</b></div>
       <div class="kpi"><span>Live calls (month)</span><b>${num(s.liveCallsThisMonth)}</b></div>
       <div class="kpi"><span>Watchlist items</span><b>${num(s.watchlistItems)}</b></div>
+      <div class="kpi"><span>Arbitrage watch</span><b>${num(s.arbitrageWatchItems || 0)}</b></div>
       <div class="kpi"><span>Pending plan requests</span><b>${num(s.pendingPlanRequests)}</b></div></div>
       <div class="card"><h3>Data providers</h3>${s.providers.map((p) => `<p>${esc(p.name)}: <b>${p.configured ? 'connected' : 'not connected'}</b></p>`).join('')}
       <p style="margin-top:10px"><a class="btn small" href="#/admin/providers">Manage providers</a></p></div>`;
@@ -1729,6 +1907,46 @@ async function adminProvidersPage() {
     }));
   } catch (e) { $('#ac').innerHTML = errBox(e); }
 }
+async function adminArbitragePage() {
+  view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('arbitrage')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
+  wireAdminOut();
+  try {
+    const r = await api('/api/admin/arbitrage-settings');
+    const s = r.settings || {};
+    const statusRows = (r.sourceStatus || []).map((x) => `<tr><td>${esc(x.source)}</td><td>${x.status === 'ok' ? '<span class="badge up">ok</span>' : x.status === 'blocked' ? '<span class="badge down">blocked</span>' : `<span class="badge est">${esc(x.status)}</span>`}</td><td>${esc(x.route || '—')}</td><td>${esc(x.message || '')}</td><td>${esc(x.checkedAt || '—')}</td></tr>`).join('');
+    $('#ac').innerHTML = `<div class="kpis">
+      <div class="kpi"><span>Arbitrage watch items</span><b>${num(r.usage.watchItems)}</b></div>
+      <div class="kpi"><span>Manual price entries</span><b>${num(r.usage.manualPrices)}</b></div></div>
+      <form id="arbSet" class="card"><h3>Thresholds &amp; math</h3>
+      <div class="formrow">
+        <label>eBay fee %<input name="feePct" type="number" min="0" max="50" step="0.1" value="${s.feePct}"></label>
+        <label>eBay per-order fee ($)<input name="feeFixed" type="number" min="0" step="0.01" value="${(s.feeFixedCents / 100).toFixed(2)}"></label>
+        <label>Shipping estimate ($)<input name="shipping" type="number" min="0" step="0.01" value="${(s.shippingCents / 100).toFixed(2)}"></label>
+        <label>Min profit ($)<input name="minProfit" type="number" min="0" step="0.01" value="${(s.minProfitCents / 100).toFixed(2)}"></label>
+        <label>Min margin %<input name="minMarginPct" type="number" min="0" max="100" step="0.1" value="${s.minMarginPct}"></label>
+        <label>Fetch cache (minutes)<input name="cacheMinutes" type="number" min="1" max="1440" step="1" value="${s.cacheMinutes}"></label>
+      </div>
+      <p class="small muted">A product is highlighted as an opportunity when its estimated profit is at least the min profit AND its margin is at least the min margin. Profit = eBay median sold − eBay fees − best source price (Amazon or Walmart) − shipping estimate.</p>
+      <button class="btn" type="submit">Save settings</button><div id="arbOut"></div></form>
+      <div class="card" style="margin-top:14px"><h3>eBay / Walmart fetch status</h3>
+      ${statusRows ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Source</th><th>Status</th><th>Route</th><th>Detail</th><th>Last checked</th></tr></thead><tbody>${statusRows}</tbody></table></div>` : '<p class="muted">No fetches yet — the status appears after the first customer runs an Arbitrage Finder search.</p>'}
+      <p class="small muted" style="margin-top:10px">If a source shows “blocked”, eBay/Walmart refused the server's direct fetch and the reader-proxy route. Adding a Reader Proxy API key in <a href="#/admin/providers">Admin → Providers</a> makes those fetches much more reliable. Blocked sources never show invented numbers — customers see an honest unavailable state and can enter their own prices, which are labelled “manual”.</p></div>`;
+    $('#arbSet').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      const settings = {
+        feePct: Number(f.feePct.value),
+        feeFixedCents: Math.round(Number(f.feeFixed.value) * 100),
+        shippingCents: Math.round(Number(f.shipping.value) * 100),
+        minProfitCents: Math.round(Number(f.minProfit.value) * 100),
+        minMarginPct: Number(f.minMarginPct.value),
+        cacheMinutes: Number(f.cacheMinutes.value),
+      };
+      try { await api('/api/admin/arbitrage-settings', { method: 'PUT', body: JSON.stringify({ settings }) }); $('#arbOut').innerHTML = '<div class="ok">Arbitrage settings saved.</div>'; }
+      catch (err) { $('#arbOut').innerHTML = errBox(err); }
+    });
+  } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
 async function adminDatabasePage() {
   view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('database')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
   wireAdminOut();
@@ -1787,7 +2005,7 @@ function route() {
   if (parts[0] === 'admin-reset') return resetPage(parts[1] || '', true);
   if (parts[0] === 'admin') {
     if (!parts[1]) return adminGate();
-    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, discounts: adminDiscountsPage, site: adminSitePage, providers: adminProvidersPage, database: adminDatabasePage, settings: adminSettingsPage };
+    const pages = { stats: adminStatsPage, customers: adminCustomersPage, plans: adminPlansPage, discounts: adminDiscountsPage, site: adminSitePage, providers: adminProvidersPage, arbitrage: adminArbitragePage, database: adminDatabasePage, settings: adminSettingsPage };
     return (pages[parts[1]] || adminStatsPage)();
   }
   if (parts[0] === 'app') {
@@ -1796,6 +2014,7 @@ function route() {
     if (parts[1] === 'finder') return finderPage({ deals: parts[2] === 'deals' });
     if (parts[1] === 'deals') return dealsPage();
     if (parts[1] === 'calculator') return calculatorPage();
+    if (parts[1] === 'arbitrage') return arbitragePage();
     if (parts[1] === 'asin') return asinPage(decodeURIComponent(parts[2] || ''));
     if (parts[1] === 'ppc') return ppcPage();
     if (parts[1] === 'reports') return reportsPage();
