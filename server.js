@@ -1163,7 +1163,7 @@ app.delete('/api/watchlist/:id', requireCustomer, (req, res) => {
 });
 
 /* --------------------------- Arbitrage Finder ------------------------------ */
-/* Amazon/Walmart buy price vs eBay SOLD price gap (lib/arbitrage.js).
+/* Amazon/AliExpress/Walmart buy price vs eBay SOLD price gap (lib/arbitrage.js).
  * Amazon side: Lumza's OWN data first — the product index, then a live
  * SP-API lookup (cap-counted like every other live call). eBay sold and
  * Walmart prices are public-page fetches with an honest blocked state;
@@ -1257,16 +1257,25 @@ app.post('/api/arbitrage/watchlist', requireCustomer, (req, res) => {
     }
   }
   /* Profit is recomputed server-side from the raw figures — the client
-   * never gets to invent the gap it claims to have seen. */
+   * never gets to invent the gap it claims to have seen. AliExpress
+   * enters as its delivered cost (price + the shipping the client saw,
+   * or the admin's default estimate when none was shown). */
   const amazonCents = centsOrNull(b.amazonCents);
   const walmartCents = centsOrNull(b.walmartCents);
+  const aliexpressCents = centsOrNull(b.aliexpressCents);
+  const aliShipCents = centsOrNull(b.aliexpressShippingCents);
+  const aliCostCents = aliexpressCents != null
+    ? aliexpressCents + (aliShipCents != null ? aliShipCents : ARB_SETTINGS.aliShippingCents)
+    : null;
   const ebayMedianCents = centsOrNull(b.ebayMedianCents);
-  const best = arbitrageLib.bestSourceOf(amazonCents, walmartCents);
+  const best = arbitrageLib.bestSourceOf(amazonCents, walmartCents, aliCostCents);
   const math = arbitrageLib.computeGap({ ebayMedianCents, sourceCents: best.cents, settings: ARB_SETTINGS });
   const cmp = {
     asin, query: String(b.query || '').slice(0, 200) || null,
     title: String(b.title || '').slice(0, 300), imageUrl: b.imageUrl ? String(b.imageUrl).slice(0, 1000) : null,
     amazon: { priceCents: amazonCents }, walmart: { priceCents: walmartCents },
+    aliexpress: { priceCents: aliexpressCents },
+    bestSource: best.source,
     ebay: { medianCents: ebayMedianCents, avgCents: centsOrNull(b.ebayAvgCents), count: intOrNull(b.ebayCount), status: String(b.ebayStatus || '').slice(0, 20) || null },
     profitCents: math.profitCents, marginPct: math.marginPct, overBar: math.overBar,
   };
@@ -1321,10 +1330,48 @@ app.post('/api/arbitrage/manual', requireCustomer, (req, res) => {
   if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
   const entry = arbitrageLib.setManual(db, req.user.id, asin, {
     walmartCents: dollarsToCents(b.walmartPrice),
+    aliexpressCents: dollarsToCents(b.aliexpressPrice),
     ebayMedianCents: dollarsToCents(b.ebayMedianPrice),
     ebayCount: intOrNull(b.ebayCount),
   });
   res.json({ asin, manual: entry });
+});
+/* One-click bridge to the eBay module: turn a comparison into a listing
+ * DRAFT prefilled from a fresh server-side comparison of the same ASIN
+ * (fetches hit the search cache, so this is the same data the customer
+ * just saw). Title goes through the eBay module's SEO generator, the
+ * suggested price is the eBay sold median, and the draft records its
+ * origin (source_type 'arbitrage', source_ref = ASIN). Publishing stays
+ * behind the eBay module's existing gates — this only prefills. */
+app.post('/api/arbitrage/draft', requireCustomer, async (req, res) => {
+  const asin = cleanAsin((req.body || {}).asin);
+  if (!asin) return res.status(400).json({ error: 'A valid ASIN is required.' });
+  const provider = providerOr503(req, res, 'spapi');
+  if (!provider) return;
+  const mid = spapi.marketplaceIdOf(provider.cfg);
+  const row = db.prepare('SELECT * FROM products WHERE marketplace_id=? AND asin=?').get(mid, asin);
+  if (!row) return res.status(404).json({ error: 'Compare this product in the Arbitrage Finder first — the draft is prefilled from that comparison.' });
+  const candidate = { ...productsLib.productRowOut(row), amazonSource: 'index' };
+  const manual = arbitrageLib.manualMap(db, req.user.id);
+  const cmp = await arbitrageLib.compareOne(db, {
+    candidate, settings: ARB_SETTINGS, proxyKey: readerProxyKey(), manual: manual[asin] || null,
+  });
+  const title = ebayLib.buildSeoTitle({
+    keyword: '', brand: candidate.brand || '', title: cmp.title || '',
+    template: EBAY_SETTINGS.titleTemplate,
+  });
+  const description = ebayLib.buildDescription({
+    title, conditionLabel: ebayLib.CONDITION_LABELS[EBAY_SETTINGS.defaultCondition] || EBAY_SETTINGS.defaultCondition,
+  }).split('{storePolicies}').join('Shipping, payment and returns follow the policies selected for this listing on eBay.');
+  const imageUrl = cmp.imageUrl || (cmp.aliexpress && cmp.aliexpress.imageUrl) || null;
+  const cleaned = ebayLib.cleanListingInput({
+    sourceType: 'arbitrage', sourceRef: asin,
+    title, priceCents: cmp.ebay.medianCents, description,
+    images: imageUrl ? [{ type: 'url', url: imageUrl }] : [],
+  }, { condition: EBAY_SETTINGS.defaultCondition, quantity: EBAY_SETTINGS.defaultQuantity });
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  const item = ebayLib.createListing(db, req.user.id, cleaned.value, ebayLib.makeSku(db, req.user.id));
+  res.status(201).json({ item, compare: cmp });
 });
 
 /* ---------------------------------- eBay ---------------------------------- */

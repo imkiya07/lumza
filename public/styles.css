@@ -117,6 +117,9 @@ table.tbl td.num,table.tbl th.num{text-align:right}
  * green tint as winning cards. */
 tr.opp td{background:#12271c}
 html[data-theme="light"] tr.opp td{background:#E6F4EA}
+/* Arbitrage Finder: the cheapest source's price cell gets the same tint. */
+.tbl td.best{background:#12271c}
+html[data-theme="light"] .tbl td.best{background:#E6F4EA}
 select,input[type=number]{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:9px 10px;font-size:14px}
 .formrow{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:12px 0}
 .formrow label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}

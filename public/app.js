@@ -1234,11 +1234,13 @@ async function ppcPage() {
 }
 
 /* ---------------------------- Arbitrage Finder ---------------------------- */
-/* Amazon/Walmart buy price vs eBay SOLD price. Amazon prices come from
- * Lumza's own index / live SP-API; eBay medians come from real sold
- * listings; when a source cannot be fetched the cell says so plainly
+/* Amazon/AliExpress/Walmart buy price vs eBay SOLD price. Amazon prices
+ * come from Lumza's own index / live SP-API; eBay medians come from real
+ * sold listings; when a source cannot be fetched the cell says so plainly
  * and the customer's own manual price (labelled) is the fallback.
+ * AliExpress compares on delivered cost (price + its shipping).
  * Profit is an estimate computed from those real figures. */
+const ARB_SOURCE_LABELS = { amazon: 'Amazon', aliexpress: 'AliExpress', walmart: 'Walmart' };
 function arbSourceBadge(source) {
   if (source === 'manual') return ' <span class="badge est">manual</span>';
   if (source === 'live') return ' <span class="badge new">live</span>';
@@ -1247,7 +1249,7 @@ function arbSourceBadge(source) {
 }
 async function arbitragePage() {
   view.innerHTML = `<div class="wrap"><h1>Arbitrage Finder</h1>
-    <p class="muted">Find price gaps: what a product costs on Amazon or Walmart vs what it actually <b>sells for</b> on eBay (sold listings, last 90 days). Amazon prices come from Lumza's own product index and live SP-API pricing. Profit below is an estimate from real figures — eBay fees and a shipping estimate are deducted.</p>
+    <p class="muted">Find price gaps: what a product costs on Amazon, AliExpress or Walmart vs what it actually <b>sells for</b> on eBay (sold listings, last 90 days). Amazon prices come from Lumza's own product index and live SP-API pricing; AliExpress is compared on delivered cost (price + shipping). Profit below is an estimate from real figures — eBay fees and a shipping estimate are deducted.</p>
     ${providerConfigured('spapi') ? '' : unavailableBox()}
     <form id="arbSf" class="card"><div class="filters">
       <div class="f grow"><label>Keyword or ASIN</label><input name="query" required placeholder="e.g. silicone kitchen utensils set — or B08N5WRWNW"></div>
@@ -1281,12 +1283,32 @@ async function arbitragePage() {
     }
     const link = w.url ? ` <a href="${esc(w.url)}" target="_blank" rel="noopener">view</a>` : '';
     return `<b>${money(w.priceCents)}</b>${arbSourceBadge(w.source)}${w.source === 'live' ? link : ''}`
-      + (w.title ? `<br><span class="small muted">${esc(w.title)}</span>` : '');
+      + (w.title ? `<br><span class="small muted">${esc(w.title)}</span>` : '')
+      + (w.fetchedAt ? `<br><span class="small muted">fetched ${esc(w.fetchedAt)}</span>` : '');
+  }
+  function aliCell(r) {
+    const a = r.aliexpress || {};
+    if (a.priceCents == null) {
+      return a.fetchStatus === 'blocked'
+        ? '<span class="muted">—</span><br><span class="small muted">AliExpress price unavailable right now — set it manually below.</span>'
+        : '<span class="muted">No AliExpress match found.</span>';
+    }
+    const link = a.url ? ` <a href="${esc(a.url)}" target="_blank" rel="noopener">view</a>` : '';
+    const ship = a.shippingCents === 0 ? 'free shipping'
+      : `+ ${money(a.shippingCents)} shipping${a.shippingEstimated ? ' (estimate)' : ''}`;
+    const meta = [
+      a.rating != null ? `★ ${a.rating}` : '',
+      a.ordersCount != null ? `${num(a.ordersCount)} sold` : '',
+    ].filter(Boolean).join(' · ');
+    return `<b>${money(a.priceCents)}</b>${arbSourceBadge(a.source)}${a.source === 'live' ? link : ''}<br><span class="small muted">${ship} → <b>${money(a.costCents)}</b> delivered</span>`
+      + (a.title ? `<br><span class="small muted">${esc(a.title)}</span>` : '')
+      + (meta ? `<br><span class="small muted">${esc(meta)}</span>` : '')
+      + (a.fetchedAt ? `<br><span class="small muted">fetched ${esc(a.fetchedAt)}</span>` : '');
   }
   function renderResults(resp) {
     const box = $('#arbRes');
     const s = resp.settings || {};
-    $('#arbMath').textContent = `Math: eBay fees ${s.feePct}% + ${money(s.feeFixedCents)} per order · shipping estimate ${money(s.shippingCents)} · opportunity = at least ${money(s.minProfitCents)} profit and ${s.minMarginPct}% margin.`;
+    $('#arbMath').textContent = `Math: eBay fees ${s.feePct}% + ${money(s.feeFixedCents)} per order · shipping estimate ${money(s.shippingCents)} · AliExpress shipping estimate ${money(s.aliShippingCents)} when a listing shows none · opportunity = at least ${money(s.minProfitCents)} profit and ${s.minMarginPct}% margin.`;
     lastResults = resp.results || [];
     if (!lastResults.length) {
       box.innerHTML = '<p>No products found for that search in Lumza\'s index or live on Amazon.</p>';
@@ -1296,29 +1318,37 @@ async function arbitragePage() {
       const profit = r.profitCents == null ? '<span class="muted">—</span>'
         : `<span class="${r.profitCents >= 0 ? 'growth-up' : 'growth-down'}">${money(r.profitCents)}</span>`;
       const listings = (r.ebay.listings || []).map((l) => `<div class="small" style="padding:3px 0;border-bottom:1px solid var(--line)"><a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.title || 'eBay listing')}</a> — <b>${money(l.priceCents)}</b>${l.soldDate ? ` · sold ${esc(l.soldDate)}` : ''}</div>`).join('');
+      const ps = r.perSource || {};
+      const perSource = ['amazon', 'aliexpress', 'walmart'].map((k) => {
+        const g = ps[k] || {};
+        return `<div class="small" style="padding:3px 0;border-bottom:1px solid var(--line)">Buy on ${ARB_SOURCE_LABELS[k]}: ${g.profitCents == null ? '<span class="muted">no price / no sold data — cannot compute</span>' : `est. profit <b class="${g.profitCents >= 0 ? 'growth-up' : 'growth-down'}">${money(g.profitCents)}</b> · margin ${g.marginPct == null ? '—' : g.marginPct + '%'}${g.overBar ? ' · <span class="badge up">OVER THE BAR</span>' : ''}`}</div>`;
+      }).join('');
       return `<tr class="${r.overBar ? 'opp' : ''}">
         <td>${r.imageUrl ? `<img class="thumb" src="${esc(r.imageUrl)}" alt=""> ` : ''}<a href="#/app/asin/${encodeURIComponent(r.asin)}" style="color:var(--text)"><b>${esc(r.title || r.asin)}</b></a><br><span class="small muted">ASIN ${esc(r.asin)}</span>${r.overBar ? ' <span class="badge up">OPPORTUNITY</span>' : ''}</td>
-        <td class="num"><b>${money(r.amazon.priceCents)}</b>${arbSourceBadge(r.amazon.source)}</td>
-        <td>${walmartCell(r)}</td>
+        <td class="num${r.bestSource === 'amazon' ? ' best' : ''}"><b>${money(r.amazon.priceCents)}</b>${arbSourceBadge(r.amazon.source)}</td>
+        <td class="${r.bestSource === 'aliexpress' ? 'best' : ''}">${aliCell(r)}</td>
+        <td class="${r.bestSource === 'walmart' ? 'best' : ''}">${walmartCell(r)}</td>
         <td>${ebayCell(r)}</td>
-        <td class="num">${r.bestSource ? `${r.bestSource === 'amazon' ? 'Amazon' : 'Walmart'}<br><b>${money(r.bestSourceCents)}</b>` : '—'}</td>
+        <td class="num">${r.bestSource ? `${ARB_SOURCE_LABELS[r.bestSource]}<br><b>${money(r.bestSourceCents)}</b>` : '—'}</td>
         <td class="num">${profit}${r.feeCents != null ? `<br><span class="small muted">fees ${money(r.feeCents)}</span>` : ''}</td>
         <td class="num">${r.marginPct == null ? '—' : r.marginPct + '%'}</td>
-        <td><button class="btn small" data-awatch="${i}">Watch</button> <button class="btn small ghost" data-amanual="${i}">Set prices</button></td>
+        <td><button class="btn small" data-awatch="${i}">Watch</button> <button class="btn small ghost" data-amanual="${i}">Set prices</button> <button class="btn small ghost" data-adraft="${i}">Create eBay draft</button></td>
       </tr>
-      <tr class="arbx" id="arbx-${i}" hidden><td colspan="8">
+      <tr class="arbx" id="arbx-${i}" hidden><td colspan="9">
+        <div style="margin-bottom:12px"><b class="small">Profit by source</b>${perSource}</div>
         ${listings ? `<div style="margin-bottom:12px"><b class="small">Recent eBay sales</b>${listings}</div>` : ''}
         <form class="arbm" data-arbm="${i}"><div class="filters">
           <div class="f"><label>Walmart price ($)</label><input name="walmartPrice" type="number" min="0" step="0.01" placeholder="e.g. 24.97"></div>
+          <div class="f"><label>AliExpress price ($)</label><input name="aliexpressPrice" type="number" min="0" step="0.01" placeholder="e.g. 12.99"></div>
           <div class="f"><label>eBay median sold ($)</label><input name="ebayMedianPrice" type="number" min="0" step="0.01" placeholder="e.g. 45.00"></div>
           <div class="f"><label>eBay sold count</label><input name="ebayCount" type="number" min="0" step="1" placeholder="optional"></div>
           <div class="f"><label>&nbsp;</label><button class="btn small" type="submit">Save my prices</button></div>
-        </div><p class="small muted">Your own prices for ASIN ${esc(r.asin)} — used (and labelled “manual”) whenever a live fetch cannot be read. Leave a field empty to clear it.</p></form>
+        </div><p class="small muted">Your own prices for ASIN ${esc(r.asin)} — used (and labelled “manual”) whenever a live fetch cannot be read. The AliExpress price is the product price; shipping is added on top (the listing's own shipping when one was read, otherwise the standard estimate). Leave a field empty to clear it.</p></form>
       </td></tr>`;
     }).join('');
     box.innerHTML = `<p class="small muted">${lastResults.length} product(s) compared for “${esc(resp.query)}”. ${callsLine(resp.calls)}</p>
       <div class="tbl-wrap"><table class="tbl"><thead><tr>
-      <th>Product</th><th class="num">Amazon</th><th>Walmart</th><th>eBay sold</th><th class="num">Best buy</th><th class="num">Est. profit</th><th class="num">Margin</th><th></th>
+      <th>Product</th><th class="num">Amazon</th><th>AliExpress</th><th>Walmart</th><th>eBay sold</th><th class="num">Best buy</th><th class="num">Est. profit</th><th class="num">Margin</th><th></th>
       </tr></thead><tbody>${rows}</tbody></table></div>`;
     box.querySelectorAll('[data-sales]').forEach((btn) => btn.addEventListener('click', () => {
       const r = lastResults.find((x) => x.asin === btn.getAttribute('data-sales'));
@@ -1337,12 +1367,24 @@ async function arbitragePage() {
         await api('/api/arbitrage/watchlist', { method: 'POST', body: JSON.stringify({
           asin: r.asin, query: lastQuery, title: r.title, imageUrl: r.imageUrl,
           amazonCents: r.amazon.priceCents, walmartCents: r.walmart.priceCents,
+          aliexpressCents: r.aliexpress.priceCents, aliexpressShippingCents: r.aliexpress.shippingCents,
           ebayMedianCents: r.ebay.medianCents, ebayAvgCents: r.ebay.avgCents,
           ebayCount: r.ebay.count, ebayStatus: r.ebay.status,
         }) });
         btn.textContent = 'Watching ✓';
         loadArbWatchlist();
       } catch (e) { alert(e.message); btn.disabled = false; }
+    }));
+    box.querySelectorAll('[data-adraft]').forEach((btn) => btn.addEventListener('click', async () => {
+      const r = lastResults[Number(btn.getAttribute('data-adraft'))];
+      btn.disabled = true;
+      btn.textContent = 'Creating…';
+      try {
+        const created = await api('/api/arbitrage/draft', { method: 'POST', body: JSON.stringify({ asin: r.asin }) });
+        /* The eBay page opens this draft in its builder on load. */
+        try { sessionStorage.setItem('lumza_open_draft', String(created.item.id)); } catch (e) { /* ignore */ }
+        location.hash = '#/app/ebay';
+      } catch (e) { alert(e.message); btn.disabled = false; btn.textContent = 'Create eBay draft'; }
     }));
     box.querySelectorAll('form.arbm').forEach((f) => f.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1352,6 +1394,7 @@ async function arbitragePage() {
         await api('/api/arbitrage/manual', { method: 'POST', body: JSON.stringify({
           asin: r.asin,
           walmartPrice: fd.get('walmartPrice') === '' ? null : Number(fd.get('walmartPrice')),
+          aliexpressPrice: fd.get('aliexpressPrice') === '' ? null : Number(fd.get('aliexpressPrice')),
           ebayMedianPrice: fd.get('ebayMedianPrice') === '' ? null : Number(fd.get('ebayMedianPrice')),
           ebayCount: fd.get('ebayCount') === '' ? null : Number(fd.get('ebayCount')),
         }) });
@@ -1361,7 +1404,7 @@ async function arbitragePage() {
   }
   async function runArbSearch(q) {
     const box = $('#arbRes');
-    box.innerHTML = '<p class="muted">Comparing Amazon, Walmart and eBay sold prices…</p>';
+    box.innerHTML = '<p class="muted">Comparing Amazon, AliExpress, Walmart and eBay sold prices…</p>';
     try {
       const resp = await api('/api/arbitrage/search', { method: 'POST', body: JSON.stringify({ query: q }) });
       lastQuery = q;
@@ -1386,7 +1429,9 @@ async function arbitragePage() {
         ${w.newlyOverBar ? '<p><span class="badge new">NEWLY OVER THE BAR</span></p>' : ''}${w.overBarLast ? '<p><span class="badge up">OPPORTUNITY</span></p>' : ''}
         <div class="stats">
           <span>Amazon: <b>${money(w.amazonSnapshotCents)}</b> → <b>${money(w.amazonLastCents)}</b></span>
+          <span>AliExpress: <b>${money(w.aliexpressSnapshotCents)}</b> → <b>${money(w.aliexpressLastCents)}</b></span>
           <span>Walmart: <b>${money(w.walmartSnapshotCents)}</b> → <b>${money(w.walmartLastCents)}</b></span>
+          <span>Best buy: <b>${w.bestSourceLast ? esc(ARB_SOURCE_LABELS[w.bestSourceLast] || w.bestSourceLast) : '—'}</b>${w.bestSourceSnapshot && w.bestSourceSnapshot !== w.bestSourceLast ? ` (was ${esc(ARB_SOURCE_LABELS[w.bestSourceSnapshot] || w.bestSourceSnapshot)})` : ''}</span>
           <span>eBay median: <b>${money(w.ebayMedianSnapshotCents)}</b> → <b>${money(w.ebayMedianLastCents)}</b>${w.ebayStatusLast === 'blocked' ? ' <span class="badge est">eBay unavailable at last check</span>' : ''}</span>
           <span>Sold: <b>${w.ebayCountLast != null ? num(w.ebayCountLast) : '—'}</b></span>
         </div>
@@ -1797,6 +1842,15 @@ async function ebayPage() {
 
   loadConn();
   loadListings();
+  /* Arriving from the Arbitrage Finder's "Create eBay draft": open the
+   * freshly prefilled draft straight in the builder. */
+  try {
+    const openId = sessionStorage.getItem('lumza_open_draft');
+    if (openId) {
+      sessionStorage.removeItem('lumza_open_draft');
+      openBuilder(Number(openId));
+    }
+  } catch (e) { /* ignore */ }
 }
 
 /* ------------------------------- watchlist -------------------------------- */
@@ -2316,15 +2370,16 @@ async function adminArbitragePage() {
         <label>eBay fee %<input name="feePct" type="number" min="0" max="50" step="0.1" value="${s.feePct}"></label>
         <label>eBay per-order fee ($)<input name="feeFixed" type="number" min="0" step="0.01" value="${(s.feeFixedCents / 100).toFixed(2)}"></label>
         <label>Shipping estimate ($)<input name="shipping" type="number" min="0" step="0.01" value="${(s.shippingCents / 100).toFixed(2)}"></label>
+        <label>AliExpress shipping estimate ($)<input name="aliShipping" type="number" min="0" step="0.01" value="${((s.aliShippingCents || 0) / 100).toFixed(2)}"></label>
         <label>Min profit ($)<input name="minProfit" type="number" min="0" step="0.01" value="${(s.minProfitCents / 100).toFixed(2)}"></label>
         <label>Min margin %<input name="minMarginPct" type="number" min="0" max="100" step="0.1" value="${s.minMarginPct}"></label>
         <label>Fetch cache (minutes)<input name="cacheMinutes" type="number" min="1" max="1440" step="1" value="${s.cacheMinutes}"></label>
       </div>
-      <p class="small muted">A product is highlighted as an opportunity when its estimated profit is at least the min profit AND its margin is at least the min margin. Profit = eBay median sold − eBay fees − best source price (Amazon or Walmart) − shipping estimate.</p>
+      <p class="small muted">A product is highlighted as an opportunity when its estimated profit is at least the min profit AND its margin is at least the min margin. Profit = eBay median sold − eBay fees − best source price (Amazon, AliExpress or Walmart) − shipping estimate. AliExpress compares on delivered cost: its product price plus the shipping the listing shows, or the AliExpress shipping estimate above when the listing shows none.</p>
       <button class="btn" type="submit">Save settings</button><div id="arbOut"></div></form>
-      <div class="card" style="margin-top:14px"><h3>eBay / Walmart fetch status</h3>
+      <div class="card" style="margin-top:14px"><h3>eBay / AliExpress / Walmart fetch status</h3>
       ${statusRows ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Source</th><th>Status</th><th>Route</th><th>Detail</th><th>Last checked</th></tr></thead><tbody>${statusRows}</tbody></table></div>` : '<p class="muted">No fetches yet — the status appears after the first customer runs an Arbitrage Finder search.</p>'}
-      <p class="small muted" style="margin-top:10px">If a source shows “blocked”, eBay/Walmart refused the server's direct fetch and the reader-proxy route. Adding a Reader Proxy API key in <a href="#/admin/providers">Admin → Providers</a> makes those fetches much more reliable. Blocked sources never show invented numbers — customers see an honest unavailable state and can enter their own prices, which are labelled “manual”.</p></div>`;
+      <p class="small muted" style="margin-top:10px">If a source shows “blocked”, that site refused the server's direct fetch and the reader-proxy route. Adding a Reader Proxy API key in <a href="#/admin/providers">Admin → Providers</a> makes those fetches much more reliable. Blocked sources never show invented numbers — customers see an honest unavailable state and can enter their own prices, which are labelled “manual”.</p></div>`;
     $('#arbSet').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = e.target;
@@ -2332,6 +2387,7 @@ async function adminArbitragePage() {
         feePct: Number(f.feePct.value),
         feeFixedCents: Math.round(Number(f.feeFixed.value) * 100),
         shippingCents: Math.round(Number(f.shipping.value) * 100),
+        aliShippingCents: Math.round(Number(f.aliShipping.value) * 100),
         minProfitCents: Math.round(Number(f.minProfit.value) * 100),
         minMarginPct: Number(f.minMarginPct.value),
         cacheMinutes: Number(f.cacheMinutes.value),

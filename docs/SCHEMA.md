@@ -110,8 +110,8 @@ A redeem writes the redemption row and the grant (comp columns /
 per-field `{set, last4}` for secrets), `provider_tests` (last
 connection-test outcome per provider: `{ ok, at, message }`),
 `arbitrage` (Arbitrage Finder thresholds: eBay fee % + per-order fee,
-shipping estimate, opportunity bar, fetch-cache minutes — validated by
-`lib/arbitrage.js` `cleanSettings`).
+shipping estimate, AliExpress shipping estimate, opportunity bar,
+fetch-cache minutes — validated by `lib/arbitrage.js` `cleanSettings`).
 
 The `providers` value also holds a fourth, admin-only provider,
 `readerproxy` (the Arbitrage Finder's reader-proxy API key). It follows
@@ -215,45 +215,57 @@ Index: `idx_offer_snaps_asin_time (asin, marketplace_id, captured_at, id)`.
 
 ## Arbitrage Finder — `lib/arbitrage.js`
 
-Amazon/Walmart buy price vs eBay SOLD price gap. Amazon prices come
-from the product index / SP-API Pricing; eBay sold stats and Walmart
-prices come from public-page fetches (direct, then the reader proxy)
-and are NEVER invented — a blocked source stores no numbers, only the
-status row below. Every stored figure is a real fetch result or a
-clearly labelled manual entry.
+Amazon/AliExpress/Walmart buy price vs eBay SOLD price gap. Amazon
+prices come from the product index / SP-API Pricing; eBay sold stats
+and Walmart/AliExpress prices come from public-page fetches (direct,
+then the reader proxy) and are NEVER invented — a blocked source
+stores no numbers, only the status row below. Every stored figure is
+a real fetch result or a clearly labelled manual entry. AliExpress
+compares on delivered cost: product price + the shipping the listing
+shows, or the admin's AliExpress shipping estimate
+(`arbitrage.aliShippingCents`) when the listing shows none — only the
+shipping is ever estimated, never the product price.
 
 ### `arbitrage_watch` — watched ASINs with snapshot vs last gap values
 `id` INTEGER PK · `owner_id` INTEGER NOT NULL REFERENCES `users(id)` ·
 `asin` TEXT NOT NULL · `query` · `title` · `image_url` ·
 `amazon_snapshot_cents` · `walmart_snapshot_cents` ·
+`aliexpress_snapshot_cents` (the AliExpress product price, before
+shipping) · `best_source_snapshot` (`amazon` | `aliexpress` |
+`walmart` — which source was cheapest at save time) ·
 `ebay_median_snapshot_cents` · `ebay_avg_snapshot_cents` ·
 `ebay_count_snapshot` · `profit_snapshot_cents` · `margin_snapshot` ·
 `over_bar_snapshot` — frozen at save time; the `*_last` mirrors
 (`amazon_last_cents` … `profit_last_cents`, `margin_last`,
-`over_bar_last`, `ebay_status_last`) are updated by an explicit
-re-check, which also sets `newly_over_bar` when the row crosses the
-opportunity bar (previous check under, new check over).
+`over_bar_last`, `ebay_status_last`, plus `aliexpress_last_cents` and
+`best_source_last`) are updated by an explicit re-check, which also
+sets `newly_over_bar` when the row crosses the opportunity bar
+(previous check under, new check over).
 `last_checked_at` · `created_at`.
 UNIQUE `(owner_id, asin)`; index `idx_arb_watch_user (owner_id)`.
+The AliExpress/best-source columns were added after the table first
+shipped; `lib/arbitrage.js` `ensureArbitrageColumns` adds them to
+older databases via guarded ALTERs at boot.
 
 ### `arbitrage_manual` — per-customer manual price fallbacks
 `owner_id` + `asin` (composite PK) · `walmart_cents` ·
-`ebay_median_cents` · `ebay_count` · `updated_at`. Entered by the
-customer for a product whose live fetch is blocked; always labelled
-"manual" in the UI and used only when the live source has no data
-(Walmart) or is not `ok` (eBay).
+`aliexpress_cents` · `ebay_median_cents` · `ebay_count` ·
+`updated_at`. Entered by the customer for a product whose live fetch
+is blocked; always labelled "manual" in the UI and used only when the
+live source has no data (Walmart, AliExpress) or is not `ok` (eBay).
 
-### `arbitrage_cache` — eBay/Walmart fetch cache
-`cache_key` TEXT PK (`ebay:<query>` / `walmart:<query>`, lower-cased) ·
-`payload` TEXT (JSON result) · `fetched_at`. Only successful fetches
-are cached, for the admin-set window (default 60 minutes); blocked or
-empty results are never cached, so a later search retries the source.
+### `arbitrage_cache` — eBay/Walmart/AliExpress fetch cache
+`cache_key` TEXT PK (`ebay:<query>` / `walmart:<query>` /
+`ali:<query>`, lower-cased) · `payload` TEXT (JSON result) ·
+`fetched_at`. Only successful fetches are cached, for the admin-set
+window (default 60 minutes); blocked or empty results are never
+cached, so a later search retries the source.
 
 ### `arbitrage_source_status` — last fetch outcome per source
-`source` TEXT PK (`ebay_sold` | `walmart`) · `status` (`ok` |
-`blocked` | `empty`) · `route` (`direct` | `reader`) · `message` ·
-`checked_at`. Shown in Admin → Arbitrage so the owner can see when a
-source is being blocked and a reader-proxy key would help.
+`source` TEXT PK (`ebay_sold` | `walmart` | `aliexpress`) · `status`
+(`ok` | `blocked` | `empty`) · `route` (`direct` | `reader`) ·
+`message` · `checked_at`. Shown in Admin → Arbitrage so the owner can
+see when a source is being blocked and a reader-proxy key would help.
 
 ## eBay module — `lib/ebay.js`
 
@@ -296,6 +308,14 @@ un-confirms the preview) · `offer_id` / `listing_id` /
 `last_synced_at` · `created_at` / `updated_at`.
 Index: `idx_ebay_listings_user (owner_id)`. Deleting a customer
 deletes their drafts with the rest of their data.
+
+A draft can also be created in one click from an Arbitrage Finder
+comparison (`POST /api/arbitrage/draft`): the server re-runs the
+comparison for the ASIN and prefills the draft with the SEO-generated
+title, the product image, and the eBay sold median as the suggested
+price, recording `source_type = 'arbitrage'` and `source_ref = ASIN`.
+It is an ordinary draft from there — the publish gates above apply
+unchanged.
 
 ## Foreign keys & integrity
 

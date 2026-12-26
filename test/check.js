@@ -101,8 +101,9 @@ let reportPolls = {};
  * bot-wall block, and the reader-proxy rescue route. */
 let arbEbayPhase = 'high'; // high | low | blocked | reader
 let arbWmPhase = 'ok';     // ok | blocked
+let arbAliPhase = 'ok';    // ok | cheap | blocked
 let arbReaderBlocked = false;
-const arbHits = { ebayDirect: 0, wmDirect: 0, reader: 0 };
+const arbHits = { ebayDirect: 0, wmDirect: 0, aliDirect: 0, reader: 0 };
 const soldDaysAgo = (n) => {
   const d = new Date(Date.now() - n * 864e5);
   return `Sold ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`;
@@ -147,6 +148,24 @@ const WALMART_HTML = `<html><body><script id="__NEXT_DATA__" type="application/j
   ] }] } } } },
 })}</script></body></html>`;
 const WALMART_BLOCKED_HTML = '<html><body><h1>Robot or human?</h1><p>Activate and hold the button to confirm that you are human. Thank you!</p></body></html>';
+/* AliExpress fixtures. Utensils set: $32.99 + $2.99 shipping = 3598
+ * delivered (deliberately NOT the cheapest source, so the original
+ * Amazon-best expectations stand). LED: $10.99 + $1.99 = 1298. The
+ * "cheap" phase drops the utensils set to $12.99 with free shipping so
+ * a forced re-check sees AliExpress win. */
+const ALI_HTML = `<html><body><div class="search-results">
+<a class="card" href="https://www.aliexpress.com/item/1005001234567890.html" title="Silicone Kitchen Utensils Set 12 Piece Cooking Tools Nonstick"><img src="https://ae01.alicdn.com/kf/test-utensils.jpg"><h2>Silicone Kitchen Utensils Set 12 Piece Cooking Tools Nonstick</h2><div class="price">US $32.99</div><div class="ship">+$2.99 shipping</div><div class="meta">4.8 · 2,000+ sold</div></a>
+<a class="card" href="https://www.aliexpress.com/item/1005001234567891.html" title="Silicone Spatula Heat Resistant Single"><h2>Silicone Spatula Heat Resistant Single</h2><div class="price">$4.49</div><div class="ship">Free shipping</div><div class="meta">4.5 · 300+ sold</div></a>
+</div></body></html>`;
+const ALI_CHEAP_HTML = `<html><body><div class="search-results">
+<a class="card" href="https://www.aliexpress.com/item/1005001234567890.html" title="Silicone Kitchen Utensils Set 12 Piece Cooking Tools Nonstick"><h2>Silicone Kitchen Utensils Set 12 Piece Cooking Tools Nonstick</h2><div class="price">US $12.99</div><div class="ship">Free shipping</div><div class="meta">4.8 · 2,000+ sold</div></a>
+</div></body></html>`;
+const ALI_LED_HTML = `<html><body><div class="search-results">
+<a class="card" href="https://www.aliexpress.com/item/1005009876543210.html" title="LED Strip Lights 16.4ft RGB Color Changing with Remote Control"><h2>LED Strip Lights 16.4ft RGB Color Changing with Remote Control</h2><div class="price">US $10.99</div><div class="ship">+$1.99 shipping</div><div class="meta">4.6 · 5,000+ sold</div></a>
+</div></body></html>`;
+const ALI_MD = `[Silicone Kitchen Utensils Set 12 Piece Cooking Tools](https://www.aliexpress.com/item/1005001234567890.html)\n\nUS $32.99\n\n+$2.99 shipping\n\n4.8 | 2,000+ sold\n\n${READER_PAD}\n`;
+const ALI_LED_MD = `[LED Strip Lights 16.4ft RGB Color Changing with Remote Control](https://www.aliexpress.com/item/1005009876543210.html)\n\nUS $10.99\n\n+$1.99 shipping\n\n4.6 | 5,000+ sold\n\n${READER_PAD}\n`;
+const ALI_BLOCKED_HTML = '<html><body><div class="captcha">Please complete the captcha to verify you are human before continuing.</div></body></html>';
 
 /* ------------------------------- fixtures -------------------------------- */
 const CATALOG_ITEM_1 = {
@@ -363,6 +382,15 @@ const stub = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       return res.end(arbWmPhase === 'blocked' ? WALMART_BLOCKED_HTML : WALMART_HTML);
     }
+    if (p === '/wholesale') {
+      arbHits.aliDirect++;
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      if (arbAliPhase === 'blocked') return res.end(ALI_BLOCKED_HTML);
+      const aliQ = u.searchParams.get('SearchText') || '';
+      if (/led/i.test(aliQ)) return res.end(ALI_LED_HTML);
+      if (arbAliPhase === 'cheap') return res.end(ALI_CHEAP_HTML);
+      return res.end(ALI_HTML);
+    }
     // Reader proxy route: the target URL is appended to the proxy base,
     // so the pathname starts with the target's scheme.
     if (p.startsWith('/http://') || p.startsWith('/https://')) {
@@ -382,6 +410,11 @@ const stub = http.createServer(async (req, res) => {
       if (p.includes('/search')) {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         return res.end(`[Silicone Kitchen Utensils Set 12 Piece Heat Resistant Cooking Tools](https://www.walmart.com/ip/Silicone-Kitchen-Utensils-Set/987654321)\n\n$34.99\n\n${READER_PAD}\n`);
+      }
+      if (p.includes('/wholesale')) {
+        const aliQ = u.searchParams.get('SearchText') || '';
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(/led/i.test(aliQ) ? ALI_LED_MD : ALI_MD);
       }
       return json(res, 404, { message: 'reader: no route' });
     }
@@ -516,6 +549,7 @@ async function main() {
       BRIGHTDATA_API_BASE: stubBase,
       EBAY_BASE: stubBase,
       WALMART_BASE: stubBase,
+      ALIEXPRESS_BASE: stubBase,
       READER_PROXY_BASE: stubBase,
       EBAY_API_BASE: stubBase,
       EBAY_AUTH_BASE: stubBase,
@@ -1130,6 +1164,29 @@ async function main() {
     check('Walmart best match picks the utensils set at 3499',
       arbLib.bestWalmartMatch(wmParsed, 'Silicone Kitchen Utensils Set').priceCents === 3499);
     check('Walmart robot page is recognised as a block', arbLib.isWalmartBlocked(WALMART_BLOCKED_HTML) === true);
+    const aliParsed = arbLib.parseAliExpressItems(ALI_HTML);
+    check('AliExpress HTML parser: 2 items; first 3299 + 299 shipping, rating 4.8, 2000 sold, image read',
+      aliParsed.length === 2 && aliParsed[0].priceCents === 3299 && aliParsed[0].shippingCents === 299
+      && aliParsed[0].rating === 4.8 && aliParsed[0].ordersCount === 2000
+      && /alicdn/.test(aliParsed[0].imageUrl || '') && aliParsed[1].shippingCents === 0, aliParsed);
+    const aliMdParsed = arbLib.parseAliExpressItems(ALI_MD);
+    check('AliExpress reader-markdown parser: title from link text, 3299 + 299 shipping, 4.8, 2000 sold',
+      aliMdParsed.length === 1 && aliMdParsed[0].priceCents === 3299 && aliMdParsed[0].shippingCents === 299
+      && aliMdParsed[0].rating === 4.8 && aliMdParsed[0].ordersCount === 2000
+      && aliMdParsed[0].title === 'Silicone Kitchen Utensils Set 12 Piece Cooking Tools', aliMdParsed);
+    check('AliExpress best match picks the utensils set; captcha page recognised as a block',
+      arbLib.bestAliExpressMatch(aliParsed, 'Silicone Kitchen Utensils Set').priceCents === 3299
+      && arbLib.isAliExpressBlocked(ALI_BLOCKED_HTML) === true && arbLib.parseAliExpressItems(ALI_BLOCKED_HTML).length === 0);
+    check('best source: AliExpress delivered cost wins when cheapest; two-arg call unchanged',
+      arbLib.bestSourceOf(2999, 3499, 1849).source === 'aliexpress' && arbLib.bestSourceOf(2999, 3499, 1849).cents === 1849
+      && arbLib.bestSourceOf(2999, 3499).source === 'amazon' && arbLib.bestSourceOf(null, null, null).source === null);
+    check('arbitrage settings: AliExpress shipping estimate defaults to 200 and validates',
+      arbLib.DEFAULT_SETTINGS.aliShippingCents === 200
+      && arbLib.cleanSettings({ aliShippingCents: 350 }).aliShippingCents === 350
+      && arbLib.cleanSettings({ aliShippingCents: -5 }).aliShippingCents === 0);
+    const gapAli = arbLib.computeGap({ ebayMedianCents: 5999, sourceCents: 1849, settings: arbLib.DEFAULT_SETTINGS });
+    check('arbitrage math (AliExpress cost 1849): fees 856, profit 2694, margin 44.9, over bar',
+      gapAli.feeCents === 856 && gapAli.profitCents === 2694 && gapAli.marginPct === 44.9 && gapAli.overBar === true, gapAli);
 
     // ---- Arbitrage Finder over HTTP: index-priced ASIN, direct fetches ----
     const arbSearch = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B08TESTAS1' });
@@ -1142,16 +1199,29 @@ async function main() {
       !!arbRow && arbRow.walmart.priceCents === 3499 && arbRow.walmart.source === 'live' && arbRow.bestSource === 'amazon' && arbRow.bestSourceCents === 2999, arbRow && arbRow.walmart);
     check('arbitrage math over HTTP: fees 856, profit 1544, margin 25.7, OPPORTUNITY',
       !!arbRow && arbRow.feeCents === 856 && arbRow.profitCents === 1544 && arbRow.marginPct === 25.7 && arbRow.overBar === true, arbRow);
+    check('arbitrage: AliExpress live — 3299 + 299 shipping = 3598 delivered, source + fetch time labelled',
+      !!arbRow && arbRow.aliexpress.priceCents === 3299 && arbRow.aliexpress.shippingCents === 299
+      && arbRow.aliexpress.costCents === 3598 && arbRow.aliexpress.source === 'live'
+      && arbRow.aliexpress.shippingEstimated === false && !!arbRow.aliexpress.fetchedAt
+      && arbRow.aliexpress.rating === 4.8 && arbRow.aliexpress.ordersCount === 2000, arbRow && arbRow.aliexpress);
+    check('arbitrage: per-source profit — Amazon 1544 / AliExpress 945 / Walmart 1044',
+      !!arbRow && arbRow.perSource.amazon.profitCents === 1544 && arbRow.perSource.aliexpress.profitCents === 945
+      && arbRow.perSource.aliexpress.marginPct === 15.8 && arbRow.perSource.walmart.profitCents === 1044, arbRow && arbRow.perSource);
     const ebayHitsBefore = arbHits.ebayDirect;
+    const aliHitsBefore = arbHits.aliDirect;
     const arbSearch2 = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B08TESTAS1' });
     check('arbitrage: second identical search served from cache (no new eBay fetch)',
       arbHits.ebayDirect === ebayHitsBefore && arbSearch2.json.results[0].ebay.fromCache === true,
       { hits: arbHits.ebayDirect, before: ebayHitsBefore });
+    check('arbitrage: AliExpress also served from cache on the repeat search',
+      arbHits.aliDirect === aliHitsBefore && arbSearch2.json.results[0].aliexpress.fromCache === true,
+      { hits: arbHits.aliDirect, before: aliHitsBefore });
 
     // ---- Arbitrage watchlist: save → recheck low → recheck high ----
     const arbSave = await call('customer', 'POST', '/api/arbitrage/watchlist', {
       asin: 'B08TESTAS1', query: 'B08TESTAS1', title: arbRow.title, imageUrl: arbRow.imageUrl,
-      amazonCents: 2999, walmartCents: 3499, ebayMedianCents: 5999, ebayAvgCents: 6000, ebayCount: 3, ebayStatus: 'direct',
+      amazonCents: 2999, walmartCents: 3499, aliexpressCents: 3299, aliexpressShippingCents: 299,
+      ebayMedianCents: 5999, ebayAvgCents: 6000, ebayCount: 3, ebayStatus: 'direct',
     });
     check('arbitrage watchlist: save recomputes profit server-side (1544, over bar)',
       arbSave.status === 201 && arbSave.json.item.profitLastCents === 1544 && arbSave.json.item.overBarLast === true, arbSave.json);
@@ -1159,6 +1229,9 @@ async function main() {
     const arbWl = await call('customer', 'GET', '/api/arbitrage/watchlist');
     check('arbitrage watchlist: one item listed with snapshot = last',
       arbWl.json.items.length === 1 && arbWl.json.items[0].ebayMedianSnapshotCents === 5999, arbWl.json);
+    check('arbitrage watchlist: AliExpress snapshot + best source tracked (3299, amazon)',
+      arbWl.json.items[0].aliexpressSnapshotCents === 3299 && arbWl.json.items[0].aliexpressLastCents === 3299
+      && arbWl.json.items[0].bestSourceSnapshot === 'amazon' && arbWl.json.items[0].bestSourceLast === 'amazon', arbWl.json.items[0]);
     arbEbayPhase = 'low';
     const arbRe1 = await call('customer', 'POST', `/api/arbitrage/watchlist/${arbWatchId}/recheck`);
     check('arbitrage recheck (eBay median drops to 3500): profit −615, off the bar, no NEW flag',
@@ -1167,15 +1240,25 @@ async function main() {
     const arbRe2 = await call('customer', 'POST', `/api/arbitrage/watchlist/${arbWatchId}/recheck`);
     check('arbitrage recheck (gap returns): NEWLY OVER THE BAR flag fires',
       arbRe2.json.item.profitLastCents === 1544 && arbRe2.json.item.overBarLast === true && arbRe2.json.item.newlyOverBar === true, arbRe2.json.item);
+    arbAliPhase = 'cheap';
+    const arbRe3 = await call('customer', 'POST', `/api/arbitrage/watchlist/${arbWatchId}/recheck`);
+    check('arbitrage recheck (AliExpress drops to 1299 free shipping): AliExpress becomes best, profit 3244',
+      arbRe3.json.item.aliexpressLastCents === 1299 && arbRe3.json.item.bestSourceLast === 'aliexpress'
+      && arbRe3.json.item.profitLastCents === 3244 && arbRe3.json.item.aliexpressChangeCents === -2000
+      && arbRe3.json.compare.aliexpress.costCents === 1299 && arbRe3.json.compare.bestSource === 'aliexpress', arbRe3.json.item);
+    arbAliPhase = 'ok';
 
     // ---- Blocked sources: honest states, then the manual fallback ----
-    arbEbayPhase = 'blocked'; arbWmPhase = 'blocked'; arbReaderBlocked = true;
+    arbEbayPhase = 'blocked'; arbWmPhase = 'blocked'; arbAliPhase = 'blocked'; arbReaderBlocked = true;
     const arbBlocked = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B09TESTAS2' });
     const arbBlockedRow = arbBlocked.json && arbBlocked.json.results && arbBlocked.json.results[0];
     check('arbitrage: eBay fully blocked → status blocked, NO sold numbers, NO profit',
       !!arbBlockedRow && arbBlockedRow.ebay.status === 'blocked' && arbBlockedRow.ebay.medianCents === null && arbBlockedRow.profitCents === null, arbBlockedRow);
     check('arbitrage: Walmart blocked → no price shown',
       !!arbBlockedRow && arbBlockedRow.walmart.priceCents === null && arbBlockedRow.walmart.status === 'blocked', arbBlockedRow && arbBlockedRow.walmart);
+    check('arbitrage: AliExpress blocked → status blocked, NO price, NO cost (never invented)',
+      !!arbBlockedRow && arbBlockedRow.aliexpress.status === 'blocked' && arbBlockedRow.aliexpress.priceCents === null
+      && arbBlockedRow.aliexpress.costCents === null && arbBlockedRow.perSource.aliexpress.profitCents === null, arbBlockedRow && arbBlockedRow.aliexpress);
     const arbManual = await call('customer', 'POST', '/api/arbitrage/manual', { asin: 'B09TESTAS2', walmartPrice: 9.99, ebayMedianPrice: 25.00, ebayCount: 7 });
     check('arbitrage manual prices saved (Walmart 999, eBay median 2500)',
       !!arbManual.json.manual && arbManual.json.manual.walmartCents === 999 && arbManual.json.manual.ebayMedianCents === 2500, arbManual.json);
@@ -1184,15 +1267,33 @@ async function main() {
     check('arbitrage: manual median used + labelled; profit 521, margin 20.8, over bar',
       arbManualRow.ebay.status === 'manual' && arbManualRow.ebay.medianCents === 2500 && arbManualRow.walmart.source === 'manual'
       && arbManualRow.profitCents === 521 && arbManualRow.marginPct === 20.8 && arbManualRow.overBar === true, arbManualRow);
+    const arbManualAli = await call('customer', 'POST', '/api/arbitrage/manual', { asin: 'B09TESTAS2', walmartPrice: 9.99, aliexpressPrice: 7.50, ebayMedianPrice: 25.00, ebayCount: 7 });
+    check('arbitrage manual: AliExpress price saved (750)',
+      !!arbManualAli.json.manual && arbManualAli.json.manual.aliexpressCents === 750, arbManualAli.json);
+    const arbManualAliSearch = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B09TESTAS2' });
+    const arbManualAliRow = arbManualAliSearch.json.results[0];
+    check('arbitrage: manual AliExpress 750 + 200 default shipping = 950 → best source, profit 570, margin 22.8',
+      arbManualAliRow.aliexpress.source === 'manual' && arbManualAliRow.aliexpress.priceCents === 750
+      && arbManualAliRow.aliexpress.shippingCents === 200 && arbManualAliRow.aliexpress.shippingEstimated === true
+      && arbManualAliRow.aliexpress.costCents === 950 && arbManualAliRow.bestSource === 'aliexpress'
+      && arbManualAliRow.profitCents === 570 && arbManualAliRow.marginPct === 22.8 && arbManualAliRow.overBar === true, arbManualAliRow);
+    const arbManualClear = await call('customer', 'POST', '/api/arbitrage/manual', { asin: 'B09TESTAS2', walmartPrice: 9.99, ebayMedianPrice: 25.00, ebayCount: 7 });
+    check('arbitrage manual: clearing the AliExpress price leaves the other manual prices intact',
+      !!arbManualClear.json.manual && arbManualClear.json.manual.aliexpressCents === null
+      && arbManualClear.json.manual.walmartCents === 999 && arbManualClear.json.manual.ebayMedianCents === 2500, arbManualClear.json);
 
     // ---- Reader-proxy rescue route (direct blocked, proxy answers) ----
-    arbEbayPhase = 'reader'; arbReaderBlocked = false; arbWmPhase = 'ok';
+    arbEbayPhase = 'reader'; arbReaderBlocked = false; arbWmPhase = 'ok'; arbAliPhase = 'ok';
     const arbReader = await call('customer', 'POST', '/api/arbitrage/search', { query: 'B09TESTAS2' });
     const arbReaderRow = arbReader.json.results[0];
     check('arbitrage: direct blocked → reader proxy returns sold stats (median 2499, 3 sold)',
       arbReaderRow.ebay.status === 'reader' && arbReaderRow.ebay.medianCents === 2499 && arbReaderRow.ebay.count === 3, arbReaderRow.ebay);
     check('arbitrage: reader-route profit uses the manual Walmart 999 → 520, over bar',
       arbReaderRow.profitCents === 520 && arbReaderRow.overBar === true, arbReaderRow);
+    check('arbitrage: AliExpress LED live via direct — 1099 + 199 = 1298 delivered, per-source profit 221',
+      arbReaderRow.aliexpress.priceCents === 1099 && arbReaderRow.aliexpress.shippingCents === 199
+      && arbReaderRow.aliexpress.costCents === 1298 && arbReaderRow.aliexpress.source === 'live'
+      && arbReaderRow.perSource.aliexpress.profitCents === 221, arbReaderRow.aliexpress);
     arbEbayPhase = 'high';
 
     // ---- Reader-proxy provider (admin-only) ----
@@ -1219,6 +1320,10 @@ async function main() {
       arbSettings0.json.settings.feePct === 13.6 && arbSettings0.json.settings.feeFixedCents === 40
       && arbSettings0.json.settings.shippingCents === 600 && arbSettings0.json.settings.minProfitCents === 500
       && arbSettings0.json.settings.minMarginPct === 20, arbSettings0.json.settings);
+    check('admin arbitrage settings: AliExpress shipping estimate defaults to $2.00',
+      arbSettings0.json.settings.aliShippingCents === 200, arbSettings0.json.settings);
+    check('admin arbitrage: AliExpress source status recorded as ok',
+      arbSettings0.json.sourceStatus.some((x) => x.source === 'aliexpress' && x.status === 'ok'), arbSettings0.json.sourceStatus);
     check('admin arbitrage usage: 1 watch item + 1 manual price entry',
       arbSettings0.json.usage.watchItems === 1 && arbSettings0.json.usage.manualPrices === 1, arbSettings0.json.usage);
     check('admin arbitrage: eBay source status recorded as ok',
@@ -1235,6 +1340,27 @@ async function main() {
       admDb.json.tables.arbitrage_watch === 1 && admDb.json.tables.arbitrage_manual === 1, admDb.json.tables);
     const arbDel = await call('customer', 'DELETE', `/api/arbitrage/watchlist/${arbWatchId}`);
     check('arbitrage watchlist: delete works', arbDel.json.ok === true, arbDel.json);
+
+    // ---- One-click: comparison row → prefilled eBay draft ----
+    const arbDraft = await call('customer', 'POST', '/api/arbitrage/draft', { asin: 'B08TESTAS1' });
+    const arbDraftItem = arbDraft.json && arbDraft.json.item;
+    check('arbitrage draft: created from the comparison (201, source arbitrage + ASIN recorded)',
+      arbDraft.status === 201 && !!arbDraftItem && arbDraftItem.sourceType === 'arbitrage'
+      && arbDraftItem.sourceRef === 'B08TESTAS1' && arbDraftItem.status === 'draft', arbDraft.json);
+    check('arbitrage draft: SEO title from the product title (brand-first words, ≤140)',
+      !!arbDraftItem && arbDraftItem.title === 'CookPro Silicone Kitchen Utensils Set' && arbDraftItem.title.length <= 140, arbDraftItem && arbDraftItem.title);
+    check('arbitrage draft: suggested price = eBay sold median 5999, product image carried over',
+      !!arbDraftItem && arbDraftItem.priceCents === 5999 && arbDraftItem.images.length === 1
+      && arbDraftItem.images[0].url === 'https://m.media-amazon.com/images/I/test1.jpg', arbDraftItem);
+    check('arbitrage draft: honest template description (no store-policies placeholder, no invented claims)',
+      !!arbDraftItem && arbDraftItem.description.includes('Silicone Kitchen Utensils Set')
+      && !arbDraftItem.description.includes('{storePolicies}'), arbDraftItem && arbDraftItem.description);
+    const arbDraftDel = await call('customer', 'DELETE', `/api/ebay/listings/${arbDraftItem.id}`);
+    check('arbitrage draft: cleanup delete works (keeps later listing counts exact)',
+      arbDraftDel.json.ok === true, arbDraftDel.json);
+    const arbDraft404 = await call('customer', 'POST', '/api/arbitrage/draft', { asin: 'B0NOTINDEX' });
+    check('arbitrage draft: ASIN never compared → 404, no draft invented',
+      arbDraft404.status === 404, arbDraft404.status);
 
     // ---- eBay module (lib/ebay.js): pure helpers ----
     const ebayLibT = require('../lib/ebay');
