@@ -2872,9 +2872,56 @@ async function adminDatabasePage() {
       <div class="card"><h3>Products by marketplace</h3>
       ${r.products.marketplaces.length ? `<table class="tbl"><tr><th>Marketplace</th><th class="num">Products</th></tr>${r.products.marketplaces.map((m) => `<tr><td>${esc(m.marketplaceId)}</td><td class="num">${num(m.count)}</td></tr>`).join('')}</table>` : '<p class="small muted">No products collected yet.</p>'}
       <p class="small muted" style="margin-top:8px">Sources: ${(r.products.sources || []).map((s) => `${esc(s.source)} ${num(s.count)}`).join(' · ') || '—'} · Last product update: ${esc(r.products.lastIngestAt || '—')}</p></div>
+      <div class="card" style="margin-top:16px"><h3>📥 Ingest products</h3>
+      <p class="small muted">Pull real Amazon catalog pages for a keyword into the product index — about 20 products per page. A run walks up to the page budget you set; whatever was fetched before an error stays ingested and is reported.</p>
+      <form id="ingForm"><div class="filters">
+        <div class="f grow"><label>Keyword</label><input id="ingKw" required placeholder="e.g. brake pads"></div>
+        <div class="f"><label>Pages (1–50)</label><input id="ingPages" type="number" min="1" max="50" value="10"></div>
+        <div class="f"><label>&nbsp;</label><button class="btn" id="ingRun" type="submit">Run ingest</button></div>
+        <div class="f"><label>&nbsp;</label><button class="btn ghost" id="ingBatch" type="button">Run big batch (12 keywords × 10 pages)</button></div>
+      </div></form>
+      <div id="ingOut"></div>
+      <ul id="ingBatchList" class="small" style="margin:8px 0 0;padding-left:18px"></ul>
+      <p class="small muted" style="margin-top:10px">Machine access (cron): when the <span class="mono">LUMZA_INGEST_KEY</span> environment variable is set on the server, this endpoint — and only this endpoint — also accepts an <span class="mono">x-ingest-key</span> header with that value instead of an admin session, so the daily ingest job never needs the admin password. Leave the variable unset to disable machine access.</p></div>
       <div class="card" style="margin-top:16px"><h3>Rows per table</h3>
       <div class="tbl-wrap"><table class="tbl"><tr><th>Table</th><th class="num">Rows</th></tr>${tableRows}</table></div>
       <p class="small muted" style="margin-top:8px">Real counts from the live database, generated ${esc(String(r.generatedAt || '').slice(0, 19).replace('T', ' '))} UTC. Full schema: <span class="mono">docs/SCHEMA.md</span> in the repository.</p></div>`;
+    const ingRun = $('#ingRun'), ingBatch = $('#ingBatch'), ingOut = $('#ingOut'), ingList = $('#ingBatchList');
+    const setIngBusy = (busy) => { ingRun.disabled = busy; ingBatch.disabled = busy; };
+    const runOneIngest = (keyword, pages) => api('/api/admin/ingest', { method: 'POST', body: JSON.stringify({ keyword, pages }) });
+    $('#ingForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const keyword = $('#ingKw').value.trim();
+      if (!keyword) return;
+      const pages = Math.min(50, Math.max(1, Number($('#ingPages').value) || 10));
+      setIngBusy(true);
+      ingOut.innerHTML = `<p class="small muted">Ingesting “${esc(keyword)}”… a many-page run can take a while.</p>`;
+      try {
+        const r = await runOneIngest(keyword, pages);
+        ingOut.innerHTML = `<div class="ok">Ingested ${num(r.ingested)} products for “${esc(r.keyword)}” (${num(r.pagesFetched)} pages, ${esc(r.stoppedReason)}). Database total: ${num(r.totalInDb)} products.</div>`;
+      } catch (err) { ingOut.innerHTML = errBox(err); }
+      setIngBusy(false);
+    });
+    ingBatch.addEventListener('click', async () => {
+      const keywords = ['auto parts', 'brake pads', 'car accessories', 'LED headlight', 'wheel hub bearing', 'car mirror', 'oil filter', 'spark plugs', 'wiper blades', 'car battery accessories', 'suspension parts', 'floor mats'];
+      setIngBusy(true);
+      ingOut.innerHTML = '';
+      ingList.innerHTML = keywords.map((k) => `<li><span class="muted">Queued</span> — ${esc(k)}</li>`).join('');
+      let totalAdded = 0;
+      for (let i = 0; i < keywords.length; i++) {
+        const li = ingList.children[i];
+        li.innerHTML = `⏳ Running — ${esc(keywords[i])}…`;
+        try {
+          const r = await runOneIngest(keywords[i], 10);
+          totalAdded += r.ingested || 0;
+          li.innerHTML = `✓ Done — ${esc(keywords[i])}: +${num(r.ingested)} ingested, database total ${num(r.totalInDb)} (${num(r.pagesFetched)} pages, ${esc(r.stoppedReason)})`;
+        } catch (err) {
+          li.innerHTML = `✗ Failed — ${esc(keywords[i])}: ${esc((err && err.message) || 'request failed')} — continuing with the next keyword.`;
+        }
+      }
+      ingOut.innerHTML = `<div class="ok">Big batch finished — ${num(totalAdded)} products ingested across ${keywords.length} keywords.</div>`;
+      setIngBusy(false);
+    });
   } catch (e) { $('#ac').innerHTML = errBox(e); }
 }
 function adminSettingsPage() {

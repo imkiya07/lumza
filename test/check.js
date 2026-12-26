@@ -57,6 +57,9 @@ const ADS_CREDS = {
   profileId: '',
 };
 const BD_CREDS = { apiToken: 'bd-token-xyz', datasetId: 'gd_l7q7dkf244hwjntr0' };
+/* Machine key for the ingest endpoint only (spawn env below). Split so
+ * no credential-shaped literal sits in this file. */
+const INGEST_KEY = 'test-ingest-' + 'key-123';
 
 /* ------------------------- eBay module fixtures -------------------------- */
 /* The child server is pointed at the same stub for every eBay host
@@ -565,10 +568,10 @@ function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
 let appPort;
 const cookies = { admin: '', customer: '' };
-async function call(who, method, p, body) {
+async function call(who, method, p, body, extraHeaders) {
   const r = await fetch(`http://127.0.0.1:${appPort}${p}`, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(cookies[who] ? { Cookie: cookies[who] } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(cookies[who] ? { Cookie: cookies[who] } : {}), ...(extraHeaders || {}) },
     body: body != null ? JSON.stringify(body) : undefined,
   });
   const setCookie = r.headers.get('set-cookie');
@@ -609,6 +612,7 @@ async function main() {
       ADS_REPORT_POLL_MS: '0',
       BD_POLL_MS: '0',
       EXPOSE_RESET_TOKEN: '1',
+      LUMZA_INGEST_KEY: INGEST_KEY,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -797,6 +801,25 @@ async function main() {
     const ing1 = await call('admin', 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 1 });
     check('bulk ingest honors the page budget (page-limit, upserts only)',
       ing1.status === 200 && ing1.json.ingested === 2 && ing1.json.pagesFetched === 1 && ing1.json.stoppedReason === 'page-limit' && ing1.json.totalInDb === 6, ing1.json);
+    // ---- ingest machine auth (LUMZA_INGEST_KEY, this endpoint only) ----
+    const noKeyNoSession = await call(null, 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 1 });
+    check('ingest machine auth: no key + no session keeps the existing 401',
+      noKeyNoSession.status === 401, noKeyNoSession.status);
+    const wrongKey = await call(null, 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 1 }, { 'x-ingest-key': 'wrong-key' });
+    check('ingest machine auth: a wrong key is refused 401',
+      wrongKey.status === 401 && /ingest key/i.test(wrongKey.json.error || ''), wrongKey.json);
+    const wrongKeyAdmin = await call('admin', 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 1 }, { 'x-ingest-key': 'wrong-key' });
+    check('ingest machine auth: a wrong key is refused even with an admin session',
+      wrongKeyAdmin.status === 401, wrongKeyAdmin.status);
+    const keyNoKeyword = await call(null, 'POST', '/api/admin/ingest', {}, { 'x-ingest-key': INGEST_KEY });
+    check('ingest machine auth: correct key passes auth and reaches validation (400, keyword required)',
+      keyNoKeyword.status === 400 && /keyword/i.test(keyNoKeyword.json.error || ''), keyNoKeyword.json);
+    const keyIng = await call(null, 'POST', '/api/admin/ingest', { keyword: 'ingest probe', pages: 1 }, { 'x-ingest-key': INGEST_KEY });
+    check('ingest machine auth: correct key runs the ingest with no session (2 upserts, page-limit, total 6)',
+      keyIng.status === 200 && keyIng.json.ingested === 2 && keyIng.json.pagesFetched === 1 && keyIng.json.stoppedReason === 'page-limit' && keyIng.json.totalInDb === 6, keyIng.json);
+    const keyOtherRoute = await call(null, 'GET', '/api/admin/stats', null, { 'x-ingest-key': INGEST_KEY });
+    check('ingest machine auth: the key opens no other admin route',
+      keyOtherRoute.status === 401, keyOtherRoute.status);
     const stats2 = await call('customer', 'GET', '/api/products/stats');
     check('product stats after ingest: 6 products in 1 marketplace', stats2.json.totalProducts === 6 && stats2.json.marketplaces.length === 1 && stats2.json.marketplaces[0].count === 6, stats2.json);
     const catWidgets = await call('customer', 'GET', '/api/products/search?category=Widgets');

@@ -303,6 +303,28 @@ function requireAdmin(req, res, next) {
   req.admin = a;
   next();
 }
+/* Machine auth for the ingest endpoint ONLY (POST /api/admin/ingest):
+ * when the LUMZA_INGEST_KEY env var is set, a request carrying an
+ * `x-ingest-key` header equal to it is accepted without an admin
+ * session — so the daily ingest cron can grow the product database
+ * without holding the admin password. The compare is constant-time.
+ * An unset env var disables this path entirely; a present-but-wrong
+ * key is refused outright (no fall-through to session auth); every
+ * other admin route still requires a real admin session. */
+function requireAdminOrIngestKey(req, res, next) {
+  const given = req.get('x-ingest-key');
+  if (given != null) {
+    const expected = process.env.LUMZA_INGEST_KEY || '';
+    const a = Buffer.from(String(given));
+    const b = Buffer.from(expected);
+    if (expected && a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      req.ingestKeyAuth = true;
+      return next();
+    }
+    return res.status(401).json({ error: 'Invalid ingest key.' });
+  }
+  return requireAdmin(req, res, next);
+}
 /* Either an admin session OR a customer session (the VA works from the
  * customer workspace; the owner manages from admin). Used only by the
  * eBay connect-link endpoint — generating the link needs no secrets and
@@ -932,8 +954,10 @@ app.post('/api/export/search.csv', requireCustomer, async (req, res) => {
  * one keyword and upsert every page into the product index, with one
  * batched Pricing call per page. Stops cleanly at the last page, at
  * the requested page budget, or on the first API error — whatever was
- * already ingested stays ingested and is reported honestly. */
-app.post('/api/admin/ingest', requireAdmin, async (req, res) => {
+ * already ingested stays ingested and is reported honestly. Auth: an
+ * admin session, or the LUMZA_INGEST_KEY machine key (this endpoint
+ * only — see requireAdminOrIngestKey). */
+app.post('/api/admin/ingest', requireAdminOrIngestKey, async (req, res) => {
   const b = req.body || {};
   const keyword = String(b.keyword || '').trim().slice(0, 120);
   if (!keyword) return res.status(400).json({ error: 'A keyword is required.' });

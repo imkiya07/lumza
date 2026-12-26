@@ -24,3 +24,9 @@ services:
         sync: false
       - key: TURSO_AUTH_TOKEN
         sync: false
+      # Optional machine key for POST /api/admin/ingest only
+      # (x-ingest-key header) so the daily ingest cron needs no admin
+      # password. Set the value in the Render dashboard; sync: false
+      # keeps Blueprint syncs from wiping it. Leave unset to disable.
+      - key: LUMZA_INGEST_KEY
+        sync: false

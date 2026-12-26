@@ -128,6 +128,19 @@ set, `DATA_DIR/lumza.db` is a Turso embedded replica (source of
 truth); without it, a plain local file. `render.yaml` is included for
 a future Render deploy (not yet deployed).
 
+### Ingest machine access (env)
+
+`LUMZA_INGEST_KEY` — optional. When set, `POST /api/admin/ingest`
+(and only that endpoint) also accepts an `x-ingest-key` header with
+this value instead of an admin session, so the daily ingest cron can
+grow the product database without holding the admin password. The
+compare is constant-time; a wrong key is refused, and leaving the
+variable unset disables machine access entirely. The admin UI's
+**Admin → Database → Ingest products** panel runs the same endpoint
+from a normal admin session (single keyword, or the 12-keyword big
+batch). On Render: set the variable in the service's Environment tab
+(see the steps in the deploy notes) — never commit its value.
+
 ### Test/stub hooks (env)
 
 `AMZ_TOKEN_URL`, `AMZ_SPAPI_BASE`, `AMZ_ADS_BASE` and
