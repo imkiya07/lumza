@@ -1920,6 +1920,7 @@ async function ebayProPage() {
       <h4>Reprice log</h4><div id="proLog"><p class="muted">Loading…</p></div></div>
   </div>`;
 
+  const sellerLink = (u) => u ? `<a href="https://www.ebay.com/sch/i.html?_ssn=${encodeURIComponent(u)}" target="_blank" rel="noopener">${esc(u)}</a>` : '—';
   const soldBadge = (s) => s && s.source
     ? `<span class="badge est">sold source: ${s.source === 'marketplace_insights' ? 'Marketplace Insights' : 'sold-listing pages'}</span>` : '';
   const aggHtml = (a, s, st) => a ? `<div class="stats">
@@ -1931,7 +1932,7 @@ async function ebayProPage() {
     </div>${soldBadge(s)}` : '';
   const topSellersHtml = (a) => a && a.topSellers && a.topSellers.length
     ? `<h4>Top sellers</h4><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Seller</th><th class="num">Units sold (on sampled listings)</th><th class="num">Listings sampled</th></tr></thead><tbody>
-      ${a.topSellers.map((t) => `<tr><td>${esc(t.username)}</td><td class="num">${t.soldKnown ? num(t.soldTotal) : '—'}</td><td class="num">${num(t.listings)}</td></tr>`).join('')}</tbody></table></div>
+      ${a.topSellers.map((t) => `<tr><td>${sellerLink(t.username)}</td><td class="num">${t.soldKnown ? num(t.soldTotal) : '—'}</td><td class="num">${num(t.listings)}</td></tr>`).join('')}</tbody></table></div>
       <p class="small muted">Sold counts come from the sold quantities eBay reports on active listings; "—" means eBay did not report a sold quantity for that seller's sampled listings.</p>` : '';
 
   /* ------------------------------ dashboard ------------------------------ */
@@ -1997,9 +1998,9 @@ async function ebayProPage() {
     try {
       const qs = username ? `username=${encodeURIComponent(username)}` : `keyword=${encodeURIComponent(keyword)}`;
       const r = await api(`/api/ebay/research/seller?${qs}`);
-      box.innerHTML = aggHtml(r.aggregates, null, null) + topSellersHtml(r.aggregates)
+      box.innerHTML = (username ? `<h4>Seller: ${sellerLink(username)}</h4>` : '') + aggHtml(r.aggregates, null, null) + topSellersHtml(r.aggregates)
         + (r.items && r.items.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Listing</th><th>Seller</th><th class="num">Price</th><th class="num">Sold</th></tr></thead><tbody>
-          ${r.items.slice(0, 30).map((it) => `<tr><td><b>${esc(it.title)}</b></td><td>${esc(it.seller || '—')}</td><td class="num">${money(it.priceCents)}</td><td class="num">${it.soldQuantity != null ? num(it.soldQuantity) : '—'}</td></tr>`).join('')}</tbody></table></div>` : '<p>No listings found.</p>');
+          ${r.items.slice(0, 30).map((it) => `<tr><td><b>${esc(it.title)}</b></td><td>${sellerLink(it.seller)}</td><td class="num">${money(it.priceCents)}</td><td class="num">${it.soldQuantity != null ? num(it.soldQuantity) : '—'}</td></tr>`).join('')}</tbody></table></div>` : '<p>No listings found.</p>');
     } catch (err) { box.innerHTML = ebayErrBox(err); }
   });
 
