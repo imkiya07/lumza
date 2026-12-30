@@ -40,6 +40,8 @@ const offersLib = require('./lib/offers');
 const dealsLib = require('./lib/deals');
 const arbitrageLib = require('./lib/arbitrage');
 const ebayLib = require('./lib/ebay');
+const dsLib = require('./lib/aliexpress-ds');
+const federatedLib = require('./lib/federated');
 
 const PORT = process.env.PORT || 3000;
 
@@ -826,12 +828,17 @@ app.get('/api/products/search', requireCustomer, (req, res) => {
     q: typeof q.q === 'string' ? q.q.slice(0, 200) : '',
     brand: typeof q.brand === 'string' ? q.brand.slice(0, 160) : '',
     category: typeof q.category === 'string' ? q.category.slice(0, 160) : '',
+    marketplaceId: typeof q.marketplace === 'string' ? q.marketplace.slice(0, 40) : '',
     minPriceCents: dollarsToCents(q.minPrice),
     maxPriceCents: dollarsToCents(q.maxPrice),
     maxRank: intOrNull(q.maxRank),
     sort: typeof q.sort === 'string' ? q.sort : 'rank',
     page: intOrNull(q.page),
     pageSize: intOrNull(q.pageSize),
+    // Cursor mode (keyset pagination) engages when the client sends
+    // ?cursor= — '' starts the walk, the returned nextCursor continues
+    // it. Absent entirely = the classic page mode.
+    ...(typeof q.cursor === 'string' ? { cursor: q.cursor.slice(0, 512) } : {}),
   });
   // Same labelled estimate the live research cards show, computed from
   // the indexed (real) fields — the score itself is never stored.
@@ -844,10 +851,74 @@ app.get('/api/products/search', requireCustomer, (req, res) => {
   res.json(out);
 });
 app.get('/api/products/facets', requireCustomer, (req, res) => {
-  res.json(productsLib.productFacets(db));
+  const q = req.query || {};
+  res.json(productsLib.productFacets(db, {
+    q: typeof q.q === 'string' ? q.q.slice(0, 200) : '',
+    brand: typeof q.brand === 'string' ? q.brand.slice(0, 160) : '',
+    category: typeof q.category === 'string' ? q.category.slice(0, 160) : '',
+    marketplaceId: typeof q.marketplace === 'string' ? q.marketplace.slice(0, 40) : '',
+    minPriceCents: dollarsToCents(q.minPrice),
+    maxPriceCents: dollarsToCents(q.maxPrice),
+    maxRank: intOrNull(q.maxRank),
+  }));
 });
 app.get('/api/products/stats', requireCustomer, (req, res) => {
   res.json(productsLib.productStats(db));
+});
+/* Federated LIVE search (lib/federated.js): the local index plus a
+ * live Amazon catalog search, eBay Browse and the AliExpress page
+ * fetch in one merged, source-labelled list. The Amazon leg is a real
+ * live call, so it is cap-checked and recorded exactly like keyword
+ * research; its results are upserted into the index (the local layer
+ * grows with every live search). When SP-API is not connected the
+ * Amazon leg simply reports 'off' — the other sources still answer,
+ * and the customer copy never mentions keys or admin screens. */
+app.get('/api/products/live-search', requireCustomer, async (req, res) => {
+  const q = typeof (req.query || {}).q === 'string' ? req.query.q.trim().slice(0, 200) : '';
+  if (!q) return res.status(400).json({ error: 'Enter a keyword to search.' });
+  const limit = Math.min(50, Math.max(1, intOrNull((req.query || {}).limit) || 24));
+  let amazonSearch = null;
+  let amazonOff = null;
+  const spDef = providersLib.providerDef('spapi');
+  if (spDef && providersLib.isConfigured(spDef, PROVIDER_CFG.spapi || {})) {
+    if (callState(req.user).remaining <= 0) {
+      // Cap exhausted: the free sources still answer; only the live
+      // Amazon leg sits this one out, labelled honestly.
+      amazonOff = { status: 'limit', message: 'Live Amazon search paused — this month’s live-call allowance is used up' };
+    } else {
+      const cfg = PROVIDER_CFG.spapi;
+      amazonSearch = async (query, n) => {
+        const found = await spapi.catalogSearch(cfg, query, n);
+        let pricing = {};
+        if (found.items.length) {
+          try { pricing = await spapi.competitivePricing(cfg, found.items.map((i) => i.asin)); } catch (e) { pricing = {}; }
+        }
+        const items = found.items.map((it) => {
+          const p = pricing[it.asin] || null;
+          return {
+            ...it,
+            priceCents: p ? p.priceCents : null,
+            totalOffers: p ? p.totalOffers : null,
+            bestRank: it.bestRank != null ? it.bestRank : (p ? p.bestRank : null),
+          };
+        });
+        try {
+          const mid = spapi.marketplaceIdOf(cfg);
+          productsLib.upsertProducts(db, items.map((it) => productsLib.rowFromItem(it, it)), 'spapi', mid);
+        } catch (e) { /* index update is best-effort */ }
+        recordCall(req.user.id, 'spapi', query);
+        return items;
+      };
+    }
+  }
+  const out = await federatedLib.liveSearch(db, {
+    q, limit,
+    amazonSearch,
+    amazonOff,
+    ebayCfg: PROVIDER_CFG.ebay || null,
+    proxyKey: readerProxyKey(),
+  });
+  res.json({ ...out, calls: callState(req.user) });
 });
 
 /* Deals over the product index (lib/deals.js): products whose current
@@ -1197,6 +1268,29 @@ function readerProxyKey() {
   const cfg = PROVIDER_CFG.readerproxy || {};
   return typeof cfg.apiKey === 'string' && cfg.apiKey ? cfg.apiKey : null;
 }
+/* AliExpress DS context for the Arbitrage Finder: the saved provider
+ * config plus a currently-valid access token. Token refreshes are
+ * persisted back into the provider config (the ONLY place tokens
+ * live). Returns null when the DS app keys are not saved at all;
+ * { cfg, token: null } when keys exist but authorization is missing
+ * or the token could not be refreshed — compareOne then records the
+ * honest 'no_token'/'off' source status and the scrape stands alone. */
+function persistDsTokens(partial) {
+  const next = JSON.parse(JSON.stringify(PROVIDER_CFG));
+  next.aliexpressds = { ...(next.aliexpressds || {}), ...partial };
+  saveProviderConfig(next);
+}
+async function aliexpressDsContext() {
+  const cfg = PROVIDER_CFG.aliexpressds || {};
+  if (!dsLib.dsConfigured(cfg)) return null;
+  if (!cfg.accessToken) return { cfg, token: null };
+  try {
+    const token = await dsLib.getValidAccessToken(cfg, persistDsTokens);
+    return { cfg: (PROVIDER_CFG.aliexpressds || cfg), token };
+  } catch (e) {
+    return { cfg, token: null };
+  }
+}
 /* Resolve the Amazon side for a search into compare-ready candidates.
  * Sends the response itself and returns null when a cap/Amazon error
  * already answered the request. */
@@ -1254,10 +1348,11 @@ app.post('/api/arbitrage/search', requireCustomer, async (req, res) => {
   const resolved = await arbitrageCandidates(req, res, q);
   if (!resolved) return;
   const manual = arbitrageLib.manualMap(db, req.user.id);
+  const ds = await aliexpressDsContext();
   const results = [];
   for (const c of resolved.candidates.slice(0, 6)) {
     results.push(await arbitrageLib.compareOne(db, {
-      candidate: c, settings: ARB_SETTINGS, proxyKey: readerProxyKey(), manual: manual[c.asin] || null,
+      candidate: c, settings: ARB_SETTINGS, proxyKey: readerProxyKey(), manual: manual[c.asin] || null, ds,
     }));
   }
   res.json({ query: q, results, settings: ARB_SETTINGS, calls: callState(req.user) });
@@ -1335,6 +1430,7 @@ app.post('/api/arbitrage/watchlist/:id/recheck', requireCustomer, async (req, re
   const cmp = await arbitrageLib.compareOne(db, {
     candidate: { asin: row.asin, title: row.title || '', imageUrl: row.image_url, priceCents: amazonCents, amazonSource },
     settings: ARB_SETTINGS, proxyKey: readerProxyKey(), manual: manual[row.asin] || null, force: true,
+    ds: await aliexpressDsContext(),
   });
   const updated = arbitrageLib.applyRecheck(db, row, cmp);
   res.json({ item: arbitrageLib.watchRowOut(updated), compare: cmp });
@@ -2605,7 +2701,35 @@ const PROVIDER_TESTERS = {
   brightdata: (cfg) => providersLib.brightDataTest(cfg),
   readerproxy: (cfg) => providersLib.readerProxyTest(cfg),
   ebay: (cfg) => providersLib.ebayTest(cfg),
+  aliexpressds: (cfg) => providersLib.aliexpressDsTest(cfg, persistDsTokens),
 };
+/* AliExpress DS OAuth helpers (Admin → Providers → AliExpress DS).
+ * The authorize URL is built from the saved App Key + the callback
+ * URL registered for the app; the code that lands on that callback is
+ * pasted back here and exchanged server-side. Token VALUES never
+ * leave the server — responses carry only status + expiry. */
+app.get('/api/admin/providers/aliexpressds/authorize-url', requireAdmin, (req, res) => {
+  const cfg = PROVIDER_CFG.aliexpressds || {};
+  if (!cfg.appKey) return res.status(400).json({ error: 'Save the AliExpress DS App Key first, then get the authorize link.' });
+  res.json({ url: dsLib.authorizeUrl(cfg), redirectUri: cfg.redirectUri || dsLib.DEFAULT_REDIRECT_URI });
+});
+app.post('/api/admin/providers/aliexpressds/exchange', requireAdmin, async (req, res) => {
+  const cfg = PROVIDER_CFG.aliexpressds || {};
+  if (!dsLib.dsConfigured(cfg)) return res.status(400).json({ error: 'Save the AliExpress DS App Key and App Secret first.' });
+  const code = String((req.body && req.body.code) || '').trim();
+  if (!code) return res.status(400).json({ error: 'Paste the authorization code from the callback page first.' });
+  try {
+    const tokens = await dsLib.exchangeCode(cfg, code);
+    persistDsTokens({
+      accessToken: tokens.accessToken,
+      tokenExpiresAt: String(tokens.accessExpiresAt || ''),
+      ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
+    });
+    res.json({ ok: true, expiresAt: tokens.accessExpiresAt || null, userNick: tokens.userNick || null });
+  } catch (e) {
+    res.status(502).json({ ok: false, error: e.message || 'AliExpress did not accept that code. Codes expire quickly and work once — authorize again and exchange the fresh code.' });
+  }
+});
 app.post('/api/admin/providers/:id/test', requireAdmin, async (req, res) => {
   const tester = PROVIDER_TESTERS[req.params.id];
   if (!tester) return res.status(404).json({ error: 'That data provider is not available.' });

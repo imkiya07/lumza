@@ -40,6 +40,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 
 const SPAPI_CREDS = {
   clientId: 'amzn1.application-oa2-client.test',
@@ -317,6 +318,17 @@ function json(res, status, obj) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(body);
 }
+/* AliExpress DS test credentials + an INDEPENDENT re-implementation
+ * of the platform signature, so the stub verifies the client's
+ * HMAC-SHA256 exactly like api-sg.aliexpress.com would (sorted
+ * name+value concatenation, '/auth/token/*' prefix on REST calls). */
+const DS_CREDS = { appKey: 'ds-test-app-key', appSecret: 'ds-test-' + 'secret', accessToken: 'ds-test-' + 'access-token', refreshToken: 'ds-test-' + 'refresh-token', accessToken2: 'ds-test-' + 'access-token-2' };
+function dsSignOk(params, secret, apiName) {
+  const keys = Object.keys(params).filter((k) => k !== 'sign' && params[k] !== '' && params[k] != null).sort();
+  let s = apiName || '';
+  for (const k of keys) s += k + params[k];
+  return crypto.createHmac('sha256', secret).update(s, 'utf8').digest('hex').toUpperCase() === params.sign;
+}
 const stub = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://stub');
   const p = u.pathname;
@@ -552,6 +564,50 @@ const stub = http.createServer(async (req, res) => {
     if (p === '/datasets/v3/progress/snap-1') return json(res, 200, { snapshot_id: 'snap-1', status: 'ready', records: 1 });
     if (p === '/datasets/v3/snapshot/snap-1') return json(res, 200, [{ asin: 'B08TESTAS1', rating: 4.5, reviews_count: 250 }]);
     if (p === '/datasets/list') return json(res, 200, [{ id: 'gd1' }, { id: 'gd2' }, { id: 'gd3' }]);
+    // AliExpress DS gateway (Singapore region shape)
+    if (p === '/sync' && req.method === 'POST') {
+      const body = Object.fromEntries(new URLSearchParams(await readBody(req)));
+      if (!dsSignOk(body, DS_CREDS.appSecret, '')) return json(res, 200, { code: 'sign-mismatch', message: 'signature check failed' });
+      if (body.app_key !== DS_CREDS.appKey) return json(res, 200, { code: 'invalid-appkey', message: 'app_key mismatch' });
+      if (body.session !== DS_CREDS.accessToken && body.session !== DS_CREDS.accessToken2) return json(res, 200, { code: 'InvalidSession', message: 'session invalid' });
+      const envKey = `${String(body.method).replace(/\./g, '_')}_response`;
+      if (body.method === 'aliexpress.ds.feedname.get') {
+        return json(res, 200, { [envKey]: { result: { promotion_name_list: { string: ['DS best sellers', 'DS new arrivals'] } } } });
+      }
+      if (body.method === 'aliexpress.ds.recommend.feed.get') {
+        return json(res, 200, { [envKey]: { result: { total_count: 2, current_page_no: 1, total_page_no: 1, products: { product: [
+          { product_id: 100500111, product_title: 'DS Feed Widget Alpha', product_main_image_url: 'https://img.example/ds1.jpg', target_sale_price: '9.99', target_original_price: '12.99', evaluation_rate: '4.8', first_level_category_name: 'Tools' },
+          { product_id: 100500222, product_title: 'DS Feed Widget Beta', product_main_image_url: 'https://img.example/ds2.jpg', target_sale_price: '19.50', evaluation_rate: '4.5', first_level_category_name: 'Tools' },
+        ] } } } });
+      }
+      if (body.method === 'aliexpress.ds.product.get') {
+        return json(res, 200, { [envKey]: { result: {
+          ae_item_base_info_dto: { product_id: 100500999, subject: 'Stub Widget Pro', avg_evaluation_rating: '4.9', sales_count: 321 },
+          multimedia_info_dto: { image_urls: 'https://img.example/ds9.jpg;https://img.example/ds9b.jpg' },
+          ae_item_sku_info_dtos: { ae_item_s_k_u_info_d_t_o: [
+            { sku_price: '15.00', offer_sale_price: '12.50' },
+            { sku_price: '14.00', offer_sale_price: '14.00' },
+          ] },
+          product_main_image_url: 'https://img.example/ds9.jpg',
+        } } });
+      }
+      if (body.method === 'aliexpress.ds.image.search') {
+        return json(res, 200, { [envKey]: { result: { total_count: 1, products: { product: [
+          { product_id: 100500777, product_title: 'Image Found Widget', product_main_image_url: 'https://img.example/ds7.jpg', target_sale_price: '7.25', evaluation_rate: '4.7' },
+        ] } } } });
+      }
+      return json(res, 200, { code: 'unknown-method', message: String(body.method) });
+    }
+    if ((p === '/rest/auth/token/create' || p === '/rest/auth/token/refresh') && req.method === 'POST') {
+      const params = Object.fromEntries(new URLSearchParams(await readBody(req)));
+      if (!dsSignOk(params, DS_CREDS.appSecret, p.replace('/rest', ''))) return json(res, 400, { code: 'sign-mismatch', message: 'signature check failed' });
+      if (p === '/rest/auth/token/create') {
+        if (params.code !== 'ds-good-code') return json(res, 400, { code: 'invalid.code', message: 'code invalid or expired' });
+        return json(res, 200, { access_token: DS_CREDS.accessToken, refresh_token: DS_CREDS.refreshToken, expires_in: 172800, refresh_expires_in: 2592000, user_nick: 'ds_tester' });
+      }
+      if (params.refresh_token !== DS_CREDS.refreshToken) return json(res, 400, { code: 'invalid.refresh', message: 'refresh token invalid' });
+      return json(res, 200, { access_token: DS_CREDS.accessToken2, refresh_token: DS_CREDS.refreshToken, expires_in: 172800, user_nick: 'ds_tester' });
+    }
     return json(res, 404, { message: `stub: no route ${p}` });
   } catch (e) {
     return json(res, 500, { message: String(e && e.message || e) });
@@ -609,6 +665,7 @@ async function main() {
       READER_PROXY_BASE: stubBase,
       EBAY_API_BASE: stubBase,
       EBAY_AUTH_BASE: stubBase,
+      ALIEXPRESS_DS_API_BASE: stubBase,
       ADS_REPORT_POLL_MS: '0',
       BD_POLL_MS: '0',
       EXPOSE_RESET_TOKEN: '1',
@@ -1904,6 +1961,199 @@ async function main() {
       productsLib.searchProducts(batchThrowDb, { q: 'epsilon' }).total === 1 &&
       productsLib.productStats(batchThrowDb).totalProducts === 5);
     rawProd.close();
+
+    // ---- AliExpress DS provider: admin flow over HTTP ----
+    const dsSecret = 'ds-test-' + 'secret';
+    const dsPut = await call('admin', 'PUT', '/api/admin/providers', { providers: { aliexpressds: { appKey: DS_CREDS.appKey, appSecret: dsSecret, redirectUri: '', accessToken: '', refreshToken: '', tokenExpiresAt: '' } } });
+    check('DS provider: keys save through the generic provider route', dsPut.status === 200, dsPut.json);
+    const provList = await call('admin', 'GET', '/api/admin/providers');
+    const dsProv = (provList.json.providers || []).find((p) => p.id === 'aliexpressds');
+    check('DS provider: listed as connected, secret masked (set + last4 only, raw value nowhere)',
+      !!dsProv && dsProv.configured === true && !JSON.stringify(provList.json).includes(dsSecret) &&
+      dsProv.fields.find((f) => f.key === 'appSecret').set === true &&
+      dsProv.fields.find((f) => f.key === 'appSecret').last4 === 'cret', dsProv && dsProv.fields);
+    const authUrl = await call('admin', 'GET', '/api/admin/providers/aliexpressds/authorize-url');
+    check('DS OAuth: authorize URL carries response_type, client_id and the registered callback',
+      authUrl.status === 200 && authUrl.json.url.includes('/oauth/authorize?') &&
+      authUrl.json.url.includes('response_type=code') &&
+      authUrl.json.url.includes(`client_id=${DS_CREDS.appKey}`) &&
+      authUrl.json.url.includes(encodeURIComponent('https://dropscout-inx3.onrender.com/callback')), authUrl.json);
+    const badEx = await call('admin', 'POST', '/api/admin/providers/aliexpressds/exchange', { code: 'ds-bad-code' });
+    check('DS OAuth: a bad code is rejected (502) and stores nothing', badEx.status === 502 && badEx.json.ok === false, badEx.json);
+    const goodEx = await call('admin', 'POST', '/api/admin/providers/aliexpressds/exchange', { code: 'ds-good-code' });
+    check('DS OAuth: good code exchanges server-side; the token value is never returned',
+      goodEx.status === 200 && goodEx.json.ok === true && typeof goodEx.json.expiresAt === 'number' &&
+      !JSON.stringify(goodEx.json).includes(DS_CREDS.accessToken), goodEx.json);
+    const provList2 = await call('admin', 'GET', '/api/admin/providers');
+    const dsProv2 = (provList2.json.providers || []).find((p) => p.id === 'aliexpressds');
+    check('DS OAuth: token persisted masked (last4 only); raw access/refresh tokens absent from the payload',
+      !!dsProv2 && dsProv2.fields.find((f) => f.key === 'accessToken').set === true &&
+      dsProv2.fields.find((f) => f.key === 'accessToken').last4 === 'oken' &&
+      !JSON.stringify(provList2.json).includes(DS_CREDS.accessToken) &&
+      !JSON.stringify(provList2.json).includes(DS_CREDS.refreshToken), dsProv2 && dsProv2.fields);
+    const dsTest = await call('admin', 'POST', '/api/admin/providers/aliexpressds/test', {});
+    check('DS test connection: signed feed call answers ok with a real product count',
+      dsTest.status === 200 && dsTest.json.ok === true && /2 products/.test(dsTest.json.detail || ''), dsTest.json);
+    const custOverview = await call('customer', 'GET', '/api/overview');
+    check('DS provider: admin-only — absent from the customer-facing provider list',
+      !(custOverview.json.providers || []).some((p) => p.id === 'aliexpressds'), (custOverview.json.providers || []).map((p) => p.id));
+
+    // ---- AliExpress DS client (in-process; the stub verifies signing) ----
+    process.env.ALIEXPRESS_DS_API_BASE = stubBase;
+    const dsLibT = require('../lib/aliexpress-ds');
+    const vecParams = { app_key: 'k1', method: 'aliexpress.ds.feedname.get', session: 'tok', sign_method: 'sha256', timestamp: '1700000000000', v: '2.0' };
+    const vecExpect = crypto.createHmac('sha256', 'vecsecret').update(Object.keys(vecParams).sort().map((k) => k + vecParams[k]).join(''), 'utf8').digest('hex').toUpperCase();
+    check('DS signing: HMAC-SHA256 over ASCII-sorted name+value pairs (independent vector)',
+      dsLibT.signParams(vecParams, '', 'vecsecret') === vecExpect);
+    const dsCfgT = { appKey: DS_CREDS.appKey, appSecret: dsSecret, accessToken: DS_CREDS.accessToken, refreshToken: DS_CREDS.refreshToken, tokenExpiresAt: String(Date.now() + 3600e3) };
+    const feed = await dsLibT.recommendFeed(dsCfgT, DS_CREDS.accessToken, 'DS best sellers', { pageSize: 2 });
+    check('DS recommend feed: TOP envelope unwrapped, prices land in cents',
+      feed.total === 2 && feed.items.length === 2 && feed.items[0].priceCents === 999 && feed.items[1].priceCents === 1950, feed);
+    const oneDs = await dsLibT.productGet(dsCfgT, DS_CREDS.accessToken, '100500999');
+    check('DS product get: cheapest SKU offer price wins (12.50 over 14.00/15.00), rating/orders/image surfaced',
+      !!oneDs && oneDs.priceCents === 1250 && oneDs.rating === 4.9 && oneDs.ordersCount === 321 && oneDs.imageUrl === 'https://img.example/ds9.jpg', oneDs);
+    const imgDs = await dsLibT.imageSearch(dsCfgT, DS_CREDS.accessToken, 'https://img.example/cand.jpg');
+    check('DS image search: one priced match', imgDs.length === 1 && imgDs[0].priceCents === 725, imgDs);
+    let persisted = null;
+    const refreshed = await dsLibT.getValidAccessToken(
+      { ...dsCfgT, tokenExpiresAt: String(Date.now() - 1000) },
+      (partial) => { persisted = partial; });
+    check('DS token refresh: expired token refreshes via /auth/token/refresh and persists the new one',
+      refreshed === DS_CREDS.accessToken2 && !!persisted && persisted.accessToken === DS_CREDS.accessToken2,
+      { refreshed, persistedKeys: persisted && Object.keys(persisted) });
+    const dsConn = await dsLibT.aliexpressDsTest(dsCfgT, null);
+    check('DS test helper: ok with feed name + product count, no secret in the message',
+      dsConn.ok === true && /2 products/.test(dsConn.detail || '') && !(dsConn.detail || '').includes(dsSecret), dsConn);
+    let dsSignErr = '';
+    try { await dsLibT.recommendFeed({ ...dsCfgT, appSecret: 'wrong-' + 'secret' }, DS_CREDS.accessToken, 'DS best sellers'); } catch (e) { dsSignErr = e.message; }
+    check('DS signing: a wrong secret is rejected by the gateway (sign-mismatch)', /sign-mismatch/.test(dsSignErr), dsSignErr);
+
+    // ---- Arbitrage Finder: DS route alongside the page scrape ----
+    process.env.ALIEXPRESS_BASE = stubBase;
+    process.env.READER_PROXY_BASE = stubBase;
+    process.env.EBAY_BASE = stubBase;
+    process.env.WALMART_BASE = stubBase;
+    const arbLibT = require('../lib/arbitrage');
+    const wrapHandle = (raw) => ({
+      exec: (sql) => raw.exec(sql),
+      prepare: (sql) => { const s = raw.prepare(sql); return { run: (...a) => s.run(...a), get: (...a) => stripMeta(s.get(...a)), all: (...a) => s.all(...a).map(stripMeta) }; },
+    });
+    const rawArb2 = new Database(path.join(dataDir, 'arb-ds.db'));
+    const arbDb2 = wrapHandle(rawArb2);
+    arbDb2.exec(arbLibT.ARBITRAGE_SCHEMA);
+    arbDb2.exec(productsLib.PRODUCTS_SCHEMA);
+    const arbSettings2 = { ...arbLibT.DEFAULT_SETTINGS };
+    const dsCmp = await arbLibT.compareOne(arbDb2, {
+      candidate: { asin: 'B0DSARB001', title: 'Image Found Widget', imageUrl: 'https://img.example/cand.jpg', priceCents: 2000, amazonSource: 'index' },
+      settings: arbSettings2, proxyKey: null, manual: null, force: true,
+      ds: { cfg: dsCfgT, token: DS_CREDS.accessToken },
+    });
+    check('arbitrage DS: image-search match wins and is labelled ds-api with the DS price',
+      dsCmp.aliexpress.source === 'ds-api' && dsCmp.aliexpress.priceCents === 725 && dsCmp.aliexpress.dsStatus === 'ok', dsCmp.aliexpress);
+    const scrapeCmp = await arbLibT.compareOne(arbDb2, {
+      candidate: { asin: 'B0DSARB002', title: 'Silicone Kitchen Utensils Set 12 Piece Cooking Tools Nonstick', imageUrl: null, priceCents: 4000, amazonSource: 'index' },
+      settings: arbSettings2, proxyKey: null, manual: null, force: true,
+      ds: { cfg: dsCfgT, token: null },
+    });
+    check('arbitrage DS: no token → the scrape stands alone, dsStatus reported honestly',
+      scrapeCmp.aliexpress.dsStatus === 'no_token' && scrapeCmp.aliexpress.source === 'live' && scrapeCmp.aliexpress.priceCents === 3299, scrapeCmp.aliexpress);
+    rawArb2.close();
+
+    // ---- million-product layer: cursor pagination + filtered facets ----
+    const rawCur = new Database(path.join(dataDir, 'cursor-test.db'));
+    const curDb = wrapHandle(rawCur);
+    curDb.exec(productsLib.PRODUCTS_SCHEMA);
+    productsLib.ensureFts(curDb);
+    const curRows = [];
+    for (let i = 1; i <= 30; i++) {
+      curRows.push({ asin: `B0CUR${String(i).padStart(5, '0')}`, title: `Cursor Widget ${i}`, brand: i % 2 ? 'CursorBrand' : 'OtherBrand', category: i % 3 ? 'Widgets' : 'Gadgets', priceCents: 100 * i, totalOffers: i, bestRank: 100 + i, rating: null, reviewCount: null });
+    }
+    check('cursor seed: 30 rows upserted', productsLib.upsertProducts(curDb, curRows, 'spapi') === 30);
+    const walkAll = (opts) => {
+      const seen = []; let cursor = ''; let pages = 0; let total = null; let lastNext = 'x';
+      for (;;) {
+        const r = productsLib.searchProducts(curDb, { ...opts, cursor, pageSize: 7 });
+        total = r.total; lastNext = r.nextCursor;
+        seen.push(...r.items.map((x) => x.asin)); pages++;
+        if (!r.hasMore) break;
+        cursor = r.nextCursor;
+        if (pages > 20) break;
+      }
+      return { seen, total, pages, lastNext };
+    };
+    const wRank = walkAll({ sort: 'rank' });
+    check('cursor walk (rank): all 30 rows exactly once across 5 pages, exact total, ends with nextCursor null',
+      wRank.seen.length === 30 && new Set(wRank.seen).size === 30 && wRank.total === 30 && wRank.pages === 5 && wRank.lastNext === null, wRank);
+    const wPrice = walkAll({ sort: 'price-desc' });
+    check('cursor walk (price-desc): complete with no duplicates',
+      wPrice.seen.length === 30 && new Set(wPrice.seen).size === 30, wPrice.seen.length);
+    const firstPrice = productsLib.searchProducts(curDb, { sort: 'price-desc', cursor: '', pageSize: 1 });
+    check('cursor mode: first price-desc row is the most expensive, hasMore true',
+      firstPrice.items[0].priceCents === 3000 && firstPrice.hasMore === true && typeof firstPrice.nextCursor === 'string', firstPrice.items[0]);
+    const wNew = walkAll({ sort: 'newest' });
+    check('cursor walk (newest, identical timestamps): tiebreak keeps it complete, no duplicates',
+      wNew.seen.length === 30 && new Set(wNew.seen).size === 30, wNew.seen.length);
+    const wQ = walkAll({ q: 'cursor widget', brand: 'CursorBrand' });
+    check('cursor walk with text + brand filter: only the 15 matching rows',
+      wQ.total === 15 && wQ.seen.length === 15, wQ);
+    const cf = productsLib.productFacets(curDb, { brand: 'CursorBrand' });
+    check('facets under a filter: total respects it; brand facet excludes its own filter; category facet respects it',
+      cf.total === 15 &&
+      cf.brands.find((b) => b.brand === 'OtherBrand').count === 15 &&
+      cf.brands.find((b) => b.brand === 'CursorBrand').count === 15 &&
+      cf.categories.reduce((a, c) => a + c.count, 0) === 15, cf);
+    rawCur.close();
+
+    // ---- federated live search (in-process) ----
+    process.env.EBAY_API_BASE = stubBase;
+    process.env.EBAY_AUTH_BASE = stubBase;
+    const fedLib = require('../lib/federated');
+    fedLib.clearCache();
+    const rawFed = new Database(path.join(dataDir, 'fed-test.db'));
+    const fedDb = wrapHandle(rawFed);
+    fedDb.exec(productsLib.PRODUCTS_SCHEMA);
+    fedDb.exec(arbLibT.ARBITRAGE_SCHEMA);
+    productsLib.ensureFts(fedDb);
+    productsLib.upsertProducts(fedDb, [{ asin: 'B0FEDLOCAL', title: 'Federated Local Widget', brand: 'FedBrand', category: 'Widgets', priceCents: 1100, totalOffers: 3, bestRank: 55 }], 'spapi');
+    const fed = await fedLib.liveSearch(fedDb, {
+      q: 'widget', limit: 24,
+      amazonSearch: async () => [{ asin: 'B0FEDAMZ01', title: 'Federated Amazon Widget', priceCents: 1500, totalOffers: 5, bestRank: 42, imageUrl: null, brand: 'FedBrand', category: 'Widgets' }],
+      ebayCfg: { appId: EBAY_CREDS.appId, certId: EBAY_CREDS.certId },
+      proxyKey: null,
+    });
+    const fedSources = Object.fromEntries(fed.sources.map((s) => [s.source, s]));
+    check('federated: four sources report status — amazon/ebay/aliexpress live ok, database answers locally',
+      fed.sources.length === 4 && fedSources.amazon.status === 'ok' && fedSources.ebay.status === 'ok' &&
+      fedSources.aliexpress.status === 'ok' && fedSources.database.count >= 1, fed.sources);
+    check('federated: merged items carry customer-safe source badges; local + amazon items present',
+      fed.items.some((i) => i.source === 'database' && i.asin === 'B0FEDLOCAL') &&
+      fed.items.some((i) => i.source === 'amazon' && i.asin === 'B0FEDAMZ01') &&
+      fed.items.every((i) => typeof i.sourceLabel === 'string' && i.sourceLabel.length > 0),
+      fed.items.map((i) => [i.source, i.asin || i.externalId]));
+    fedLib.clearCache();
+    const fedOff = await fedLib.liveSearch(fedDb, { q: 'widget', limit: 24, amazonSearch: null, ebayCfg: null, proxyKey: null });
+    check('federated: unconfigured sources report off — never an error, never invented rows',
+      fedOff.sources.find((s) => s.source === 'amazon').status === 'off' &&
+      fedOff.sources.find((s) => s.source === 'ebay').status === 'off', fedOff.sources);
+    rawFed.close();
+
+    // ---- federated live search + cursor mode over HTTP ----
+    await call('freshds', 'POST', '/api/auth/signup', { name: 'DS Tester', email: 'ds-tester@test.com', password: 'userpass123' });
+    const liveSearch = await call('freshds', 'GET', '/api/products/live-search?q=widget&limit=12');
+    check('live-search route: merged sources over HTTP with the Amazon leg live via the SP-API stub',
+      liveSearch.status === 200 && Array.isArray(liveSearch.json.sources) && liveSearch.json.sources.length === 4 &&
+      liveSearch.json.sources.find((s) => s.source === 'amazon').status === 'ok' &&
+      liveSearch.json.items.some((i) => i.source === 'amazon'), liveSearch.json && liveSearch.json.sources);
+    const cursorHttp = await call('freshds', 'GET', '/api/products/search?cursor=&pageSize=5&sort=price-desc');
+    check('products search over HTTP: cursor mode shape (page null, hasMore/nextCursor consistent)',
+      cursorHttp.status === 200 && cursorHttp.json.page === null && typeof cursorHttp.json.total === 'number' &&
+      (cursorHttp.json.hasMore ? typeof cursorHttp.json.nextCursor === 'string' : cursorHttp.json.nextCursor === null), cursorHttp.json);
+    if (cursorHttp.json && cursorHttp.json.hasMore) {
+      const cursorHttp2 = await call('freshds', 'GET', `/api/products/search?cursor=${encodeURIComponent(cursorHttp.json.nextCursor)}&pageSize=5&sort=price-desc`);
+      check('products search over HTTP: the second cursor page differs from the first',
+        cursorHttp2.status === 200 &&
+        JSON.stringify(cursorHttp2.json.items.map((i) => i.asin)) !== JSON.stringify(cursorHttp.json.items.map((i) => i.asin)), null);
+    }
   } finally {
     child.kill('SIGTERM');
     stub.close();

@@ -481,7 +481,12 @@ async function finderPage(opts) {
       <div class="f grow"><label>Search live on Amazon</label><input name="keyword" placeholder="e.g. silicone kitchen utensils set"></div>
       <div class="f"><label>&nbsp;</label><button class="btn ghost" type="submit">Search live on Amazon</button></div>
     </div><p class="small muted">One live call. Live results are also added to the product database above.</p></form>
-    <div id="lres" style="margin-top:18px"></div></div>`;
+    <div id="lres" style="margin-top:18px"></div>
+    <form id="gf" class="card" style="margin-top:22px"><div class="filters">
+      <div class="f grow"><label>Search everywhere (live)</label><input name="keyword" placeholder="One keyword — the database, Amazon, eBay and AliExpress searched together"></div>
+      <div class="f"><label>&nbsp;</label><button class="btn ghost" type="submit">Search everywhere</button></div>
+    </div><p class="small muted">One merged list with every result labelled by where it came from. The database part is instant; the live parts are searched fresh.</p></form>
+    <div id="gres" style="margin-top:18px"></div></div>`;
 
   const PAGE_SIZE = 24;
   const state = { page: 1, category: '', deals: startDeals, dealTotal: null, dealFacets: null };
@@ -634,10 +639,16 @@ async function finderPage(opts) {
       return s.totalProducts;
     } catch (e) { $('#dbLine').textContent = ''; return null; }
   }
-  async function loadDb() {
-    if (state.deals) return loadDeals();
-    const box = $('#fres');
-    box.innerHTML = '<p class="muted">Searching the database…</p>';
+  /* Database browse = a cursor walk (keyset pagination, see
+   * lib/products.js): the first load fetches page one with an empty
+   * cursor; scrolling near the bottom (IntersectionObserver) or the
+   * Load more button appends the next batch using the returned
+   * nextCursor. Any filter/sort/category change restarts the walk via
+   * loadDb(). This stays O(page) per batch at any database size —
+   * the old numbered pager deep-OFFSETed its way through the table. */
+  const dbWalk = { cursor: '', total: 0, shown: 0, loading: false, done: false };
+  let dbObserver = null;
+  function dbParams(cursor) {
     const params = new URLSearchParams();
     const q = $f('fQ').value.trim();
     if (q) params.set('q', q);
@@ -647,48 +658,78 @@ async function finderPage(opts) {
     if ($f('fMaxPrice').value) params.set('maxPrice', $f('fMaxPrice').value);
     if ($f('fMaxBsr').value) params.set('maxRank', $f('fMaxBsr').value);
     params.set('sort', $f('fSort').value);
-    params.set('page', String(state.page));
+    params.set('cursor', cursor || '');
     params.set('pageSize', String(PAGE_SIZE));
+    return params;
+  }
+  function renderDbHead() {
+    const head = $('#fHead');
+    if (!head) return;
+    head.innerHTML = `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><p class="small muted" style="flex:1;min-width:220px">Showing ${num(dbWalk.shown)} of ${num(dbWalk.total)} products${state.category ? ` in “${esc(state.category)}”` : ''} — from the Lumza database (no live call used).${dbWalk.done ? '' : ' Keep scrolling (or tap “Load more”) for the next batch.'}</p>
+      <button type="button" class="btn small ghost" id="fExport">⬇ Export these results (CSV)</button></div><div id="fExportOut"></div>`;
+    const expBtn = $('#fExport');
+    if (expBtn) expBtn.addEventListener('click', async () => {
+      expBtn.disabled = true;
+      try {
+        const ep = dbParams('');
+        ep.delete('cursor'); ep.delete('pageSize');
+        await downloadCsv(`/api/export/finder.csv${ep.toString() ? `?${ep.toString()}` : ''}`, null, 'lumza-finder.csv');
+        $('#fExportOut').innerHTML = '<div class="ok">CSV downloaded — all matching products, not just the ones shown.</div>';
+      } catch (err) { $('#fExportOut').innerHTML = errBox(err); }
+      expBtn.disabled = false;
+    });
+  }
+  async function loadDb() {
+    if (state.deals) return loadDeals();
+    dbWalk.cursor = ''; dbWalk.total = 0; dbWalk.shown = 0; dbWalk.done = false; dbWalk.loading = false;
+    if (dbObserver) { dbObserver.disconnect(); dbObserver = null; }
+    $('#fres').innerHTML = '<p class="muted">Searching the database…</p>';
+    await loadMoreDb(true);
+  }
+  async function loadMoreDb(first) {
+    if (dbWalk.loading || (dbWalk.done && !first)) return;
+    dbWalk.loading = true;
+    const box = $('#fres');
     try {
-      const r = await api(`/api/products/search?${params.toString()}`);
-      const totalPages = Math.max(1, Math.ceil(r.total / r.pageSize));
-      if (state.page > totalPages) { state.page = totalPages; return loadDb(); }
-      const from = r.total === 0 ? 0 : (r.page - 1) * r.pageSize + 1;
-      const to = Math.min(r.total, r.page * r.pageSize);
-      const pageBtns = [];
-      for (let p = 1; p <= totalPages; p++) {
-        if (p === 1 || p === totalPages || Math.abs(p - r.page) <= 2) pageBtns.push(p);
-        else if (pageBtns[pageBtns.length - 1] !== '…') pageBtns.push('…');
+      const r = await api(`/api/products/search?${dbParams(dbWalk.cursor).toString()}`);
+      dbWalk.total = r.total;
+      dbWalk.shown += (r.items || []).length;
+      dbWalk.cursor = r.nextCursor || '';
+      dbWalk.done = !r.hasMore;
+      if (first) {
+        if (r.total === 0) {
+          box.innerHTML = `<div class="card"><h3>Nothing in the database matches — yet</h3><p>No collected product fits those filters. Loosen a filter, or run a live search below: every live result is added to the database, so the next browse finds more.</p></div>`;
+          return;
+        }
+        box.innerHTML = `<div id="fHead"></div><div id="fGrid"></div>
+          <div id="fMore" style="margin-top:16px;text-align:center"><button type="button" class="btn ghost" id="fMoreBtn">Load more products</button><p class="small muted" id="fMoreNote" style="margin-top:8px"></p></div>`;
+        const mb = $('#fMoreBtn');
+        if (mb) mb.addEventListener('click', () => loadMoreDb(false));
+        if ('IntersectionObserver' in window) {
+          dbObserver = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) loadMoreDb(false); }, { rootMargin: '600px' });
+          dbObserver.observe($('#fMore'));
+        }
       }
-      const pager = r.total > r.pageSize ? `<div style="margin-top:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-        <button type="button" class="btn small ghost" data-page="${r.page - 1}" ${r.page <= 1 ? 'disabled' : ''}>← Prev</button>
-        ${pageBtns.map((p) => p === '…' ? '<span class="muted">…</span>' : `<button type="button" class="btn small ${p === r.page ? '' : 'ghost'}" data-page="${p}">${p}</button>`).join('')}
-        <button type="button" class="btn small ghost" data-page="${r.page + 1}" ${r.page >= totalPages ? 'disabled' : ''}>Next →</button></div>` : '';
-      const byAsin = {};
-      (r.items || []).forEach((it) => { byAsin[it.asin] = it; });
-      box.innerHTML = r.total === 0
-        ? `<div class="card"><h3>Nothing in the database matches — yet</h3><p>No collected product fits those filters. Loosen a filter, or run a live Amazon search below: every live result is added to the database, so the next browse finds more.</p></div>`
-        : `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><p class="small muted" style="flex:1;min-width:220px">Showing ${num(from)}–${num(to)} of ${num(r.total)} products${state.category ? ` in “${esc(state.category)}”` : ''} — from the Lumza database (no live call used).</p>
-          <button type="button" class="btn small ghost" id="fExport">⬇ Export these results (CSV)</button></div>
-          <div id="fExportOut"></div>
-          <div class="grid" style="margin-top:12px">${r.items.map(researchCard).join('')}</div>${pager}`;
-      const expBtn = $('#fExport');
-      if (expBtn) expBtn.addEventListener('click', async () => {
-        expBtn.disabled = true;
-        try {
-          const ep = new URLSearchParams(params);
-          ep.delete('page'); ep.delete('pageSize');
-          await downloadCsv(`/api/export/finder.csv${ep.toString() ? `?${ep.toString()}` : ''}`, null, 'lumza-finder.csv');
-          $('#fExportOut').innerHTML = '<div class="ok">CSV downloaded — all matching products, not just this page.</div>';
-        } catch (err) { $('#fExportOut').innerHTML = errBox(err); }
-        expBtn.disabled = false;
-      });
-      wireSaveButtons(box, byAsin);
-      box.querySelectorAll('[data-page]').forEach((btn) => btn.addEventListener('click', () => {
-        const p = Number(btn.getAttribute('data-page'));
-        if (p >= 1 && p <= totalPages && p !== state.page) { state.page = p; loadDb(); }
-      }));
-    } catch (err) { box.innerHTML = errBox(err); }
+      const grid = $('#fGrid');
+      if (grid && (r.items || []).length) {
+        const batch = document.createElement('div');
+        batch.className = 'grid';
+        batch.style.marginTop = '12px';
+        batch.innerHTML = r.items.map(researchCard).join('');
+        grid.appendChild(batch);
+        const byAsin = {};
+        r.items.forEach((it) => { byAsin[it.asin] = it; });
+        wireSaveButtons(batch, byAsin);
+      }
+      renderDbHead();
+      const moreBtn = $('#fMoreBtn');
+      if (moreBtn) moreBtn.style.display = dbWalk.done ? 'none' : '';
+      const note = $('#fMoreNote');
+      if (note) note.textContent = dbWalk.done ? `All ${num(dbWalk.total)} matching products are shown.` : '';
+      if (dbWalk.done && dbObserver) { dbObserver.disconnect(); dbObserver = null; }
+    } catch (err) {
+      if (first) box.innerHTML = errBox(err);
+    } finally { dbWalk.loading = false; }
   }
 
   $('#ff').addEventListener('submit', (e) => { e.preventDefault(); state.category = $f('fCategory').value; state.page = 1; loadDb(); if (!state.deals) loadFacets(); });
@@ -710,6 +751,42 @@ async function finderPage(opts) {
       wireSaveButtons(box, byAsin);
       loadStats(); if (!state.deals) loadFacets(); state.page = 1; loadDb();
     } catch (err) { box.innerHTML = err.code === 'NOT_CONNECTED' ? unavailableBox() : errBox(err); }
+  });
+  /* "Search everywhere": the federated live search — database +
+   * Amazon + eBay + AliExpress merged, each card badged with the
+   * source it came from and a per-source status line up top. Plain
+   * product language only; no provider/API talk on this surface. */
+  function fedCard(it) {
+    const badgeCls = { database: 'new', amazon: 'amz', ebay: 'cj', aliexpress: 'ae' }[it.source] || 'est';
+    const asinLink = it.asin ? `#/app/asin/${encodeURIComponent(it.asin)}` : null;
+    const href = asinLink || it.productUrl || '#';
+    return `<div class="card">
+      ${it.imageUrl ? `<img class="pimg" src="${esc(it.imageUrl)}" alt="">` : ''}
+      <p><span class="badge ${badgeCls}">${esc(it.sourceLabel || it.source || '')}</span></p>
+      <h3><a href="${esc(href)}" ${asinLink ? '' : 'target="_blank" rel="noopener"'} style="color:var(--text)">${esc(it.title || it.externalId || '')}</a></h3>
+      <p class="price">${money(it.priceCents)}${it.shippingCents ? ` <span class="small muted">+ ${money(it.shippingCents)} shipping</span>` : ''}</p>
+      <div class="stats">
+        ${it.bestRank != null ? `<span>Best rank: <b>#${num(it.bestRank)}</b></span>` : ''}
+        ${it.rating != null ? `<span>Rating: <b>${it.rating}</b></span>` : ''}
+        ${it.ordersCount != null ? `<span>Sold: <b>${num(it.ordersCount)}</b></span>` : ''}
+        ${it.totalOffers != null ? `<span>Offers: <b>${num(it.totalOffers)}</b></span>` : ''}
+      </div></div>`;
+  }
+  $('#gf').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kw = e.target.keyword.value.trim();
+    if (!kw) return;
+    const box = $('#gres');
+    box.innerHTML = '<p class="muted">Searching every source…</p>';
+    try {
+      const r = await api(`/api/products/live-search?q=${encodeURIComponent(kw)}&limit=36`);
+      const chips = (r.sources || []).map((s) => `<span class="badge ${s.status === 'ok' ? 'up' : (s.status === 'empty' ? 'est' : 'down')}" title="${esc(s.message || '')}">${esc(s.source)}: ${esc(s.status)}${s.count ? ` (${num(s.count)})` : ''}</span>`).join(' ');
+      box.innerHTML = `<p class="small muted"><b>Everywhere search</b> — ${num(r.total)} products merged from all sources for “${esc(kw)}”. ${callsLine(r.calls)}</p>
+        <p style="margin:8px 0">${chips}</p>
+        ${(r.items || []).length ? `<div class="grid">${r.items.map(fedCard).join('')}</div>` : '<p>No products found in any source for that keyword.</p>'}`;
+      loadStats();
+      if (!state.deals) loadFacets();
+    } catch (err) { box.innerHTML = errBox(err); }
   });
 
   const total = await loadStats();
@@ -2708,7 +2785,7 @@ async function adminProvidersPage() {
         : `<label>${esc(f.label)}${f.set ? ` <span class="small muted">(saved${f.last4 ? `, …${esc(f.last4)}` : ''} — leave blank to keep)</span>` : ''}</label><input name="${esc(f.key)}" type="${f.type === 'password' ? 'password' : 'text'}" value="${f.type === 'password' ? '' : esc(f.value || '')}" autocomplete="off">`).join('')}
       <p style="margin-top:12px"><button class="btn small" type="submit">Save</button>
       <button class="btn small ghost" type="button" data-test="${esc(p.id)}">Test connection</button></p>
-      <div class="provOut"></div></form></div>`).join('');
+      <div class="provOut"></div></form>${p.id === 'aliexpressds' ? '<div data-ds-connect="aliexpressds"></div>' : ''}</div>`).join('');
     $('#ac').querySelectorAll('form[data-prov]').forEach((form) => {
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -2731,7 +2808,44 @@ async function adminProvidersPage() {
         out.innerHTML = `<div class="${r2.ok ? 'ok' : 'err'}">${esc(r2.message || r2.detail || (r2.ok ? 'Connected.' : 'Test failed.'))}</div>`;
       } catch (err) { out.innerHTML = errBox(err); }
     }));
+    const dsBox = $('#ac').querySelector('[data-ds-connect="aliexpressds"]');
+    if (dsBox) renderDsConnect(dsBox, r.providers.find((p) => p.id === 'aliexpressds'));
   } catch (e) { $('#ac').innerHTML = errBox(e); }
+}
+/* AliExpress DS one-time authorization (Admin → Providers). The app
+ * has ONE registered callback, so the flow is: get the authorize link,
+ * open it, sign in to AliExpress, copy the `code` from the callback
+ * page's address bar, paste it here — the server exchanges it and
+ * stores the token. Token values are never shown on this page. */
+function renderDsConnect(box, p) {
+  if (!box || !p) return;
+  const f = {};
+  (p.fields || []).forEach((x) => { f[x.key] = x; });
+  const tokSet = Boolean(f.accessToken && f.accessToken.set);
+  const expMs = f.tokenExpiresAt && f.tokenExpiresAt.value ? Number(f.tokenExpiresAt.value) : null;
+  const callback = (f.redirectUri && f.redirectUri.value) || 'https://dropscout-inx3.onrender.com/callback';
+  box.innerHTML = `<div class="notice" style="margin-top:12px"><b>Connect the app (one-time authorization)</b>
+    <p class="small" style="margin:6px 0">Access token: <b>${tokSet ? `saved${expMs ? ` — expires ${esc(new Date(expMs).toISOString().slice(0, 10))}` : ''}` : 'not authorized yet'}</b>. After you authorize, AliExpress sends the browser to the callback registered for this app (${esc(callback)}) with a <b>code</b> in the address bar — copy that code and paste it below. Codes expire in minutes and work once.</p>
+    <p style="margin:8px 0"><button type="button" class="btn small" id="dsAuthBtn">1 · Get authorize link</button> <span id="dsAuthOut" class="small"></span></p>
+    <p style="margin:8px 0"><input id="dsCode" placeholder="2 · Paste the authorization code here" style="max-width:420px"> <button type="button" class="btn small" id="dsExBtn">Exchange code for token</button></p>
+    <div id="dsOut"></div></div>`;
+  box.querySelector('#dsAuthBtn').addEventListener('click', async () => {
+    const out = box.querySelector('#dsAuthOut');
+    try {
+      const r = await api('/api/admin/providers/aliexpressds/authorize-url');
+      out.innerHTML = `<a href="${esc(r.url)}" target="_blank" rel="noopener">Open the AliExpress authorize page →</a> (sign in as the app owner account)`;
+    } catch (err) { out.textContent = err.message; }
+  });
+  box.querySelector('#dsExBtn').addEventListener('click', async () => {
+    const out = box.querySelector('#dsOut');
+    const code = box.querySelector('#dsCode').value.trim();
+    if (!code) { out.innerHTML = errBox(new Error('Paste the authorization code first.')); return; }
+    out.innerHTML = '<p class="muted small">Exchanging…</p>';
+    try {
+      const r = await api('/api/admin/providers/aliexpressds/exchange', { method: 'POST', body: JSON.stringify({ code }) });
+      out.innerHTML = `<div class="ok">Token saved${r.expiresAt ? ` — valid until ${esc(new Date(r.expiresAt).toISOString().slice(0, 10))}` : ''}. Now press “Test connection” above to verify the DS API end to end.</div>`;
+    } catch (err) { out.innerHTML = errBox(err); }
+  });
 }
 async function adminArbitragePage() {
   view.innerHTML = `<div class="wrap"><h1>Admin</h1>${adminTabs('arbitrage')}<div id="ac"><p class="muted">Loading…</p></div></div>`;
